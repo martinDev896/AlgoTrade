@@ -841,6 +841,11 @@
                 </select></label>
             </div>
             <p id="ph2-preview" class="ph-preview"></p>
+            <div class="ph2-recovery-choice" role="group" aria-label="Recovery contract">
+              <span class="ph2-recovery-choice-label">Recovery contract</span>
+              <button id="ph2-rec-over2" class="ph2-rec-choice active" type="button" aria-pressed="true">Over 2</button>
+              <button id="ph2-rec-under7" class="ph2-rec-choice" type="button" aria-pressed="false">Under 7</button>
+            </div>
                
             <div class="sniper-options">
               <label for="ph2-recovery" title="Off = a losing side is just recorded"><input id="ph2-recovery" type="checkbox" checked /> Recovery</label>
@@ -851,6 +856,7 @@
 
             <div class="sniper-actions">
               <button id="ph2-run" class="btn-buy btn-buy-green">▶ Run</button>
+              <button id="ph2-pause" class="btn-buy ph2-pause-btn" disabled>Ⅱ Pause</button>
               <button id="ph2-stop" class="btn-buy btn-buy-red" disabled>■ Stop</button>
             </div>
             <div id="ph2-msg" class="sniper-msg hidden"></div>
