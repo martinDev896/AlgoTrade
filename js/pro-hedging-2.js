@@ -28,7 +28,8 @@
     pattern: $("ph2-pattern"), confirm: $("ph2-confirm"), strengthPattern: $("ph2-strength-pattern"), strengthConfirm: $("ph2-strength-confirm"), mult: $("ph2-mult"), maxRec: $("ph2-maxrec"), recDur: $("ph2-recdur"),
     maxStake: $("ph2-maxstake"), afterLimit: $("ph2-afterlimit"),
     recovery: $("ph2-recovery"), immediate: $("ph2-immediate"), fast: $("ph2-fast"), hardStop: $("ph2-hardstop"),
-    preview: $("ph2-preview"), run: $("ph2-run"), stop: $("ph2-stop"), msg: $("ph2-msg"),
+    preview: $("ph2-preview"), run: $("ph2-run"), pause: $("ph2-pause"), stop: $("ph2-stop"),
+    recOver2: $("ph2-rec-over2"), recUnder7: $("ph2-rec-under7"), msg: $("ph2-msg"),
     mode: $("ph2-mode"), digitNow: $("ph2-digit-now"), digits: $("ph2-digits"),
     entryTxt: $("ph2-entry-txt"), entryBar: $("ph2-entry-bar"),
     patLabel: $("ph2-pat-label"), patTxt: $("ph2-pat-txt"), patBar: $("ph2-pat-bar"),
@@ -237,7 +238,7 @@
   }
   function onMarketPicked(sel) {
     const symbol = sel.value;
-    if (!symbol || session) return;
+    if (!symbol || (session && (!session.snapshot().paused || session.snapshot().mode === "entry"))) return;
     const meta = symbolMeta(symbol);
     if (typeof selectSymbol === "function") selectSymbol(symbol, meta ? meta.displayName : symbol);
   }
@@ -246,6 +247,10 @@
   document.addEventListener("algotrade:symbol-selected", () => {
     if (!(AppState.allSymbols || []).length) return;
     if (el.marketSelect.options.length <= 1) populateMarketSelect(); else syncSelection();
+    if (session && session.snapshot().paused) {
+      const meta = symbolMeta(AppState.selectedSymbol);
+      if (meta) session.setSymbol(meta.symbol, decimalPlacesFor(meta.pipSize));
+    }
   });
   // After a reconnect the tick feed resumes by itself (markets.js); reload the history to cover the gap.
   document.addEventListener("algotrade:reconnected", () => {
@@ -278,6 +283,7 @@
     const int = (x) => Number.isInteger(num(x));
     const cfg = {
       currency: activeCurrency(), symbol: meta.symbol, pipDecimals: decimalPlacesFor(meta.pipSize),
+      recoveryType: el.recUnder7.classList.contains("active") ? "UNDER7" : "OVER2",
       stake: num(el.stake), duration: num(el.duration), skipRun: num(el.skipRun), skipBetween: num(el.skipBetween), tp: num(el.tp), sl: num(el.sl),
       recoveryEnabled: !!el.recovery.checked, immediate: !!el.immediate.checked, fastRecovery: !!el.fast.checked, hardStop: !!el.hardStop.checked,
       recPattern: num(el.pattern), recConfirm: num(el.confirm), recStrengthPattern: num(el.strengthPattern), recStrengthConfirm: num(el.strengthConfirm), mult: num(el.mult), maxRec: num(el.maxRec), recDuration: num(el.recDur),
@@ -337,16 +343,23 @@
     if (e.detail.bot === "prohedging2") return;
     running[e.detail.bot] = !!e.detail.running;
     otherRunning = running.overunder ? "Over/Under" : running.evenodd ? "Even/Odd" : running.prohedging ? "Pro Hedging" : null;
-    setRunningUI(!!session);
+    setRunningUI(!!session, session ? session.snapshot().paused : false, session ? session.snapshot().mode : "stopped");
   });
   const announce = (on) => document.dispatchEvent(new CustomEvent("algotrade:sniper-run-state", { detail: { bot: "prohedging2", running: on } }));
 
-  function setRunningUI(on) {
+  function setRunningUI(on, paused, mode) {
     el.run.disabled = on || !!otherRunning;
     el.run.title = otherRunning && !on ? "The " + otherRunning + " bot is running. Stop it first." : "";
     el.stop.disabled = !on;
-    SETTINGS.forEach((x) => { x.disabled = on || ((x === el.marketSelect || x === el.widgetMarket) && !!otherRunning); });
-    el.marketSelect.title = el.widgetMarket.title = on ? "Stop the running bot to change market" : "";
+    el.pause.disabled = !on;
+    el.pause.textContent = paused ? "▶ Resume" : "Ⅱ Pause";
+    el.pause.classList.toggle("is-paused", !!paused);
+    SETTINGS.forEach((x) => {
+      const market = x === el.marketSelect || x === el.widgetMarket;
+      x.disabled = on ? !(paused && market && mode !== "entry") : (market && !!otherRunning);
+    });
+    el.recOver2.disabled = el.recUnder7.disabled = !on || !paused;
+    el.marketSelect.title = el.widgetMarket.title = on && !paused ? "Pause the bot to change market" : "";
   }
 
   // ==========================================================
@@ -363,10 +376,11 @@
   const winningRange = (label) => (isOverLeg(label) ? "3–9" : "0–6");       // digits that WIN Over 2 / Under 7
 
   function render(s) {
+    if (session) setRunningUI(true, !!s.paused, s.mode);
     // mode chip
     const stopped = s.mode === "stopped";
-    el.mode.textContent = s.reconnecting ? "Reconnecting…" : MODE_TEXT[s.mode] || "Stopped";
-    el.mode.className = "sniper-chip" + (s.reconnecting ? " warn" : !stopped ? " running" : "");
+    el.mode.textContent = s.paused ? "Paused" : s.reconnecting ? "Reconnecting…" : MODE_TEXT[s.mode] || "Stopped";
+    el.mode.className = "sniper-chip" + (s.paused ? " warn" : s.reconnecting ? " warn" : !stopped ? " running" : "");
 
     // entry confirmation
     const waiting = s.mode === "waiting";
@@ -493,6 +507,21 @@
     });
   });
 
+  el.pause.addEventListener("click", () => {
+    if (!session) return;
+    const state = session.snapshot();
+    if (state.paused) session.resume(); else session.pause();
+  });
+  function chooseRecovery(type) {
+    const under = type === "UNDER7";
+    el.recUnder7.classList.toggle("active", under);
+    el.recUnder7.setAttribute("aria-pressed", String(under));
+    el.recOver2.classList.toggle("active", !under);
+    el.recOver2.setAttribute("aria-pressed", String(!under));
+    if (session && session.snapshot().paused) session.setRecoveryType(type);
+  }
+  el.recOver2.addEventListener("click", () => chooseRecovery("OVER2"));
+  el.recUnder7.addEventListener("click", () => chooseRecovery("UNDER7"));
   el.stop.addEventListener("click", () => { if (session) session.stop(); });
 
   // Switching accounts rebuilds the session — never leave a bot running across that.
