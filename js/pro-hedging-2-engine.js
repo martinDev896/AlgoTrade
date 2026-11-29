@@ -718,7 +718,9 @@ function startHedge2Engine(deps, cfg, hooks) {
     const digit = Number(Number(t.quote).toFixed(cfg.pipDecimals).slice(-1));
     lastDigit = digit;
     if (hooks.tickDigit) hooks.tickDigit(digit);
-    if (running) {
+    // While paused, ignore incoming ticks for all strategy logic. This freezes
+    // entry skip counts, recovery patterns, and confirmation counts until Resume.
+    if (running && !paused) {
       if (rec) {
         if (rec.phase === "pattern" && !rec.placing) {
           // Pattern (before EVERY recovery trade): P LOSING digits in a row - digits that lose the recovery contract.
