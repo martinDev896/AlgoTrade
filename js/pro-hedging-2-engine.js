@@ -11,7 +11,7 @@
 //             at the same moment (same stake, same duration). Exactly one of
 //             them always loses (digit 0-4: Over 4 loses; 5-9: Under 5 loses).
 //   OUTCOME   The losing contract is recovered, the winning one never is.
-//   RECOVERY  ONLY Over 2 (digits 3-9 win, 0-2 lose), whichever side lost,
+//   RECOVERY  User-selected Over 2 (digits 3-9 win) or Under 7 (digits 0-6 win),
 //             with a martingale (stake x multiplier after every loss).
 //             0. (optional, before EVERY recovery trade) PATTERN: wait for AT LEAST P
 //                LOSING digits in a row (Over 2 loses on 0-2). More than P in a row
@@ -58,7 +58,10 @@ function startHedge2Engine(deps, cfg, hooks) {
   const pause = (t) => new Promise((res) => setTimeout(res, t));
 
   const S = cfg.stake;
-  const OVER = HEDGE2_RULES.OVER, UNDER = HEDGE2_RULES.UNDER, REC = HEDGE2_RULES.recovery;
+  const OVER = HEDGE2_RULES.OVER, UNDER = HEDGE2_RULES.UNDER;
+  let REC = Object.assign({}, HEDGE2_RULES.recovery, cfg.recoveryType === "UNDER7"
+    ? { contract: "DIGITUNDER", barrier: 7, name: "Under" }
+    : { contract: "DIGITOVER", barrier: 2, name: "Over" });
   const SKIP_RUN = Math.max(0, Math.floor(cfg.skipRun || 0));            // ticks skipped right after Run
   const SKIP_BETWEEN = Math.max(0, Math.floor(cfg.skipBetween || 0));    // ticks skipped after a cycle has settled
   const PAT = Math.max(0, Math.floor(cfg.recPattern || 0));   // losing digits in a row before the confirm digits (0 = off)
@@ -70,7 +73,8 @@ function startHedge2Engine(deps, cfg, hooks) {
   // (unless the "when the limit is reached" setting says otherwise).
   const rows = [];                 // every contract bought: the trade history
   let rowSeq = 0;
-  let running = true, ended = false;
+  let running = true, ended = false, paused = false;
+  let resumeWaiters = [];
   let entryBusy = false;           // an entry cycle (two contracts) is in progress
   let activeOps = 0;               // entry cycles / recovery loops currently executing
   let inflight = 0;                // contracts bought and not yet confirmed
@@ -88,7 +92,7 @@ function startHedge2Engine(deps, cfg, hooks) {
 
   // ---------- Contract specs ----------
   const initialSpec = (r) => ({ side: r.side, contract: r.contract, barrier: r.barrier, label: r.name + " " + r.barrier, duration: cfg.duration });
-  const recoverySpec = () => ({ side: "OVER", contract: REC.contract, barrier: REC.barrier, label: REC.name + " " + REC.barrier, duration: cfg.recDuration });
+  const recoverySpec = () => ({ side: REC.side || (REC.contract === "DIGITUNDER" ? "UNDER" : "OVER"), contract: REC.contract, barrier: REC.barrier, label: REC.name + " " + REC.barrier, duration: cfg.recDuration });
   const specLoses = (spec, d) => (spec.contract === "DIGITOVER" ? !(d > spec.barrier) : !(d < spec.barrier));
   const recStake = (leg) => round2(S * Math.pow(cfg.mult, leg.level));
 
@@ -112,8 +116,8 @@ function startHedge2Engine(deps, cfg, hooks) {
       else { curStake = rec.openStake || recStake(rec); nextRec = round2(S * Math.pow(cfg.mult, rec.level + 1)); }
     }
     return {
-      mode: st.mode, running: running, reconnecting: reconnectNoticeOn,
-      symbol: cfg.symbol, lastDigit: lastDigit,
+      mode: st.mode, running: running, paused: paused, reconnecting: reconnectNoticeOn,
+      symbol: cfg.symbol, lastDigit: lastDigit, recoveryType: REC.name + " " + REC.barrier,
       entrySkipLeft: st.mode === "waiting" ? st.skipLeft : 0, entrySkipNeed: st.skipNeed,
       patCount: rec && rec.phase === "pattern" ? Math.min(rec.patCount, rec.patternNeed) : 0, patNeed: rec ? rec.patternNeed : PAT,
       recCount: rec && rec.phase === "confirm" ? Math.min(rec.count, rec.confirmNeed) : 0, recNeed: rec ? rec.confirmNeed : cfg.recConfirm,
@@ -131,6 +135,17 @@ function startHedge2Engine(deps, cfg, hooks) {
   }
   const emitState = function () { if (hooks.state) hooks.state(snapshot()); };
   function setMode(m) { st.mode = m; }
+  function waitUntilResumed() {
+    if (!paused) return Promise.resolve();
+    return new Promise((resolve) => resumeWaiters.push(resolve));
+  }
+  function resumeGate() {
+    if (!paused) return;
+    paused = false;
+    const waiters = resumeWaiters; resumeWaiters = [];
+    waiters.forEach((resolve) => resolve());
+    emitState();
+  }
 
   // ---------- Trade history rows ----------
   function addRow(spec, phase, stake, contractId, level) {
@@ -337,7 +352,7 @@ function startHedge2Engine(deps, cfg, hooks) {
   const refreshQuotes = function () { setQuotes(desiredQuotes()); };
 
   // ---------- Buying ----------
-  async function buyOne(spec, stake) {
+  async function buyOne(spec, stake, allowDuringPause) {
     const parts = [];
     const key = qKey(spec, stake);
     const q = quotes.get(key);
@@ -356,7 +371,7 @@ function startHedge2Engine(deps, cfg, hooks) {
           proposal = res.proposal;
         }
         const tb = now();
-        const r = await sendSafe({ buy: proposal.id, price: proposal.ask_price }, { contract: spec.contract, stake: stake });
+        const r = await sendSafe({ buy: proposal.id, price: proposal.ask_price }, { contract: spec.contract, stake: stake, pauseGate: !allowDuringPause });
         parts.push("buy " + ms(tb, now()));
         lastTrace = parts.join(" -> ");
         if (!r.buy || !r.buy.contract_id) throw new Error("Trade did not go through.");
@@ -543,7 +558,7 @@ function startHedge2Engine(deps, cfg, hooks) {
       const specs = [initialSpec(OVER), initialSpec(UNDER)];
       const t0 = now();
       const tries = await Promise.all(specs.map((spec) =>
-        buyOne(spec, S).then((r) => ({ ok: true, spec: spec, r: r }), (e) => ({ ok: false, spec: spec, e: e }))));
+        buyOne(spec, S, true).then((r) => ({ ok: true, spec: spec, r: r }), (e) => ({ ok: false, spec: spec, e: e }))));
       const bought = tries.filter((x) => x.ok);
       tries.filter((x) => !x.ok).forEach(function (x) {
         if (x.e && x.e.stopAbort) return;
@@ -590,7 +605,7 @@ function startHedge2Engine(deps, cfg, hooks) {
     }
   }
 
-  // ---------- Recovery: one losing side, same contract, same barrier ----------
+  // ---------- Recovery: one losing side, using the user-selected recovery contract ----------
   function reconcile(row, poc, leg) {
     // The early (exit-digit) read said LOSS; Deriv's confirmed result replaces it here.
     const actual = Number(poc.profit) || 0;
@@ -613,6 +628,8 @@ function startHedge2Engine(deps, cfg, hooks) {
     let nextBuy = null, lossSeenAt = null;
     try {
       for (;;) {
+        await waitUntilResumed();
+        if (!running || ended) throw stopAbortError();
         leg.phase = "open";
         setMode("recovery");
         const stake = recStake(leg);
@@ -666,8 +683,12 @@ function startHedge2Engine(deps, cfg, hooks) {
         const block = recBlock(leg, nStake);
         if (block) { return endLeg(leg, block.kind, block.msg); }
         if (cfg.immediate) {
+          // Pause is a safe boundary between contracts; an already-open contract is always allowed to settle.
+          await waitUntilResumed();
+          if (!running || ended) throw stopAbortError();
+          if (leg.cycleWon) return endLeg(leg, "won");
           // Straight away: the next buy goes out BEFORE any screen work, using the quote prepared while this trade was open.
-          nextBuy = { promise: buyOne(spec, nStake) };
+          nextBuy = { promise: buyOne(recoverySpec(), nStake) };
           lossSeenAt = seenAt;
           emitState();
           continue;
@@ -760,15 +781,52 @@ function startHedge2Engine(deps, cfg, hooks) {
   emitState();
   log("Started: " + (SKIP_RUN > 0 ? "skipping " + SKIP_RUN + " tick(s), then " : "") + "buy Over 4 + Under 5 together (stake " + S.toFixed(2) + ", " + cfg.duration + " tick(s)). " +
       (cfg.recoveryEnabled
-        ? "The losing side is recovered with Over 2 only, after " + (PAT > 0 ? PAT + " losing digit(s) then " : "") + cfg.recConfirm + " qualifying digit(s); " + (cfg.immediate ? "immediate" : "confirmed") + " re-buys, max " + cfg.maxRec + " trades."
+        ? "The losing side is recovered with " + REC.name + " " + REC.barrier + ", after " + (PAT > 0 ? PAT + " losing digit(s) then " : "") + cfg.recConfirm + " qualifying digit(s); " + (cfg.immediate ? "immediate" : "confirmed") + " re-buys, max " + cfg.maxRec + " trades."
         : "Recovery is off."));
 
   return {
     done: done,
     snapshot: snapshot,
+    pause: function () {
+      if (!running || ended || paused) return;
+      paused = true;
+      log("Bot paused - current stage and recovery state are preserved.");
+      emitState();
+    },
+    resume: function () {
+      if (!running || ended || !paused) return;
+      resumeGate();
+      log("Bot resumed - continuing from the previous stage.");
+      emitState();
+    },
+    setRecoveryType: function (type) {
+      if (!paused || !running) return false;
+      REC = type === "UNDER7"
+        ? { side: "UNDER", contract: "DIGITUNDER", barrier: 7, name: "Under" }
+        : { side: "OVER", contract: "DIGITOVER", barrier: 2, name: "Over" };
+      cfg.recoveryType = type === "UNDER7" ? "UNDER7" : "OVER2";
+      if (rec) {
+        rec.contract = REC.contract; rec.barrier = REC.barrier; rec.label = REC.name + " " + REC.barrier;
+        rec.patCount = 0; rec.count = 0;
+        if (rec.phase === "pattern" || rec.phase === "confirm") rec.phase = rec.patternNeed > 0 ? "pattern" : "confirm";
+      }
+      refreshQuotes(); emitState(); return true;
+    },
+    setSymbol: function (symbol, pipDecimals) {
+      if (!paused || !running || entryBusy || !symbol) return false;
+      cfg.symbol = symbol;
+      if (pipDecimals !== undefined && pipDecimals !== null) cfg.pipDecimals = pipDecimals;
+      if (rec) {
+        rec.patCount = 0; rec.count = 0;
+        if (rec.phase === "pattern" || rec.phase === "confirm") rec.phase = rec.patternNeed > 0 ? "pattern" : "confirm";
+      }
+      lastDigit = null;
+      quotes.clear(); setQuotes(desiredQuotes()); emitState(); return true;
+    },
     stop: function () {
       if (!running) return;
       running = false;
+      if (paused) { paused = false; const waiters = resumeWaiters; resumeWaiters = []; waiters.forEach((resolve) => resolve()); }
       recQueue.length = 0;
       setQuotes([]);
       if (rec && (rec.phase === "confirm" || rec.phase === "pattern")) rec = null;
