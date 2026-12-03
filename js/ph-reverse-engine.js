@@ -54,6 +54,9 @@ function startPHReverseEngine(deps, cfg, hooks) {
   const rows = [];                 // every contract bought: the trade history
   let rowSeq = 0;
   let running = true, ended = false, paused = false;
+  // Auto-pause is independent of the trader's manual Pause button. While auto-paused,
+  // only its own recovery-resumption watcher processes ticks.
+  let autoPaused = false, autoPauseMode = null, recoveryLossStreak = 0, autoShadow = null;
   let pauseWaiters = [];
   function releasePauseWaiters() { const waiters = pauseWaiters; pauseWaiters = []; waiters.forEach((resolve) => resolve()); }
   function waitWhilePaused() { return paused ? new Promise((resolve) => pauseWaiters.push(resolve)) : Promise.resolve(); }
@@ -104,12 +107,16 @@ function startPHReverseEngine(deps, cfg, hooks) {
       else { curStake = rec.openStake || recStake(rec); nextRec = round2(S * Math.pow(cfg.mult, rec.level + 1)); }
     }
     return {
-      mode: st.mode, paused: paused, running: running, reconnecting: reconnectNoticeOn,
+      mode: st.mode, paused: paused, autoPaused: autoPaused, autoPauseMode: autoPauseMode, running: running, reconnecting: reconnectNoticeOn,
       symbol: cfg.symbol, lastDigit: lastDigit,
       entryCount: st.mode === "waiting" ? Math.min(st.entryCount, cfg.nEntry) : 0, entryNeed: cfg.nEntry,
-      patCount: rec && rec.phase === "winning" ? Math.min(rec.patCount, rec.patternNeed) : 0, patNeed: rec ? rec.patternNeed : PAT,
-      recCount: rec && rec.phase === "confirm" ? Math.min(rec.count, rec.confirmNeed) : 0, recNeed: rec ? rec.confirmNeed : cfg.recConfirm,
-      recPhase: rec ? rec.phase : null,
+      patCount: autoPaused && autoPauseMode === "shadow" && autoShadow ? Math.min(autoShadow.patCount, autoShadow.patternNeed) : (rec && rec.phase === "winning" ? Math.min(rec.patCount, rec.patternNeed) : 0),
+      patNeed: autoPaused && autoPauseMode === "shadow" && autoShadow ? autoShadow.patternNeed : (rec ? rec.patternNeed : PAT),
+      recCount: autoPaused && autoPauseMode === "shadow" && autoShadow ? Math.min(autoShadow.count, autoShadow.confirmNeed) : (rec && rec.phase === "confirm" ? Math.min(rec.count, rec.confirmNeed) : 0),
+      recNeed: autoPaused && autoPauseMode === "shadow" && autoShadow ? autoShadow.confirmNeed : (rec ? rec.confirmNeed : cfg.recConfirm),
+      recPhase: autoPaused ? (autoPauseMode === "immediate" ? "auto-immediate" : autoShadow ? (autoShadow.phase === "winning" ? "auto-winning" : autoShadow.phase === "confirm" ? "auto-confirm" : "auto-open") : "auto-immediate") : (rec ? rec.phase : null),
+      shadowRemaining: autoShadow ? autoShadow.remaining : 0, shadowDuration: cfg.recDuration,
+      recoveryLossStreak: recoveryLossStreak, autoPauseLosses: cfg.autoPauseLosses || 0,
       recContract: rec ? rec.label : null,
       recTrades: rec ? rec.trades : 0, maxRec: cfg.maxRec,
       level: rec ? rec.level : st.carry, carry: st.carry,
@@ -309,7 +316,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
     });
   }
   function desiredQuotes() {
-    if (!running || ended || paused) return [];
+    if (!running || ended || paused || autoPaused) return [];
     const out = [];
     if (rec) {
       if (rec.phase !== "open") out.push({ spec: recoverySpec(recoveryRuleOf()), stake: recStake(rec) });
@@ -465,6 +472,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
     if (offReconnect) offReconnect();
     if (watchdog) clearInterval(watchdog);
     reconnectNoticeOn = false;
+    autoPaused = false; autoPauseMode = null; autoShadow = null;
     setQuotes([]);
     rec = null; recQueue.length = 0;
     setMode("stopped");
@@ -472,6 +480,103 @@ function startPHReverseEngine(deps, cfg, hooks) {
     emitState();
     if (hooks.finished) hooks.finished();
     resolveDone();
+  }
+
+  // ---------- Recovery-loss auto-pause ----------
+  function resetShadowWatcher(leg) {
+    const spec = recoverySpec(recoveryRuleOf());
+    autoShadow = {
+      phase: "winning", spec: spec,
+      patternNeed: Math.max(1, Math.floor(leg.patternNeed || 1)),
+      confirmNeed: Math.max(1, Math.floor(leg.confirmNeed || 1)),
+      patCount: 0, count: 0, remaining: 0,
+    };
+  }
+  function enterAutoPause(leg) {
+    autoPaused = true;
+    autoPauseMode = cfg.immediate ? "immediate" : "shadow";
+    leg.phase = "autoPaused";
+    leg.placing = false;
+    if (autoPauseMode === "shadow") resetShadowWatcher(leg);
+    else autoShadow = null;
+    setQuotes([]);
+    log("Auto-paused after " + recoveryLossStreak + " consecutive recovery losses. " +
+      (autoPauseMode === "immediate"
+        ? "Waiting for a winning digit; the next recovery purchase will be sent on that same tick."
+        : "Monitoring shadow recovery trades until the configured recovery pattern produces a win."));
+    emitState();
+  }
+  function finishAutoPause(leg, reason) {
+    autoPaused = false;
+    autoPauseMode = null;
+    autoShadow = null;
+    recoveryLossStreak = 0;
+    if (leg && rec === leg) {
+      leg.phase = "winning";
+      leg.patCount = 0;
+      leg.count = 0;
+      leg.placing = false;
+    }
+    log(reason);
+    refreshQuotes();
+    emitState();
+  }
+  function processAutoPauseTick(digit) {
+    if (!autoPaused || paused || !running || !rec) return;
+    if (autoPauseMode === "immediate") {
+      const spec = recoverySpec(recoveryRuleOf());
+      if (!specLoses(spec, digit)) {
+        const leg = rec;
+        autoPaused = false;
+        autoPauseMode = null;
+        autoShadow = null;
+        recoveryLossStreak = 0;
+        leg.phase = "open";
+        leg.placing = true;
+        log("Auto-pause ended: a winning digit confirmed the losing streak was over. Placing the recovery contract on this same tick.");
+        runRecovery(leg);
+      }
+      return;
+    }
+    if (autoPauseMode !== "shadow" || !autoShadow) return;
+    const shadow = autoShadow;
+    if (shadow.phase === "open") {
+      shadow.remaining--;
+      if (shadow.remaining <= 0) {
+        const shadowWon = !specLoses(shadow.spec, digit);
+        if (shadowWon) {
+          finishAutoPause(rec, "Auto-pause ended: a shadow recovery trade won. The bot is now waiting for a fresh recovery pattern before placing a real contract.");
+        } else {
+          log("Shadow recovery trade lost. Auto-pause remains active; monitoring for another complete pattern and shadow trade.");
+          resetShadowWatcher(rec);
+          emitState();
+        }
+      }
+      return;
+    }
+    if (shadow.phase === "winning") {
+      if (!specLoses(shadow.spec, digit)) shadow.patCount++;
+      else shadow.patCount = 0;
+      if (shadow.patCount >= shadow.patternNeed) {
+        shadow.phase = "confirm";
+        shadow.count = 0;
+      }
+      return;
+    }
+    if (shadow.phase === "confirm") {
+      if (specLoses(shadow.spec, digit)) {
+        shadow.count++;
+        if (shadow.count >= shadow.confirmNeed) {
+          shadow.phase = "open";
+          shadow.remaining = Math.max(1, Math.floor(cfg.recDuration || 1));
+          log("Shadow recovery pattern complete. Observing " + shadow.remaining + " tick(s) to evaluate the hypothetical recovery trade.");
+        }
+      } else {
+        shadow.phase = "winning";
+        shadow.patCount = 0;
+        shadow.count = 0;
+      }
+    }
   }
 
   // ---------- Recovery legs ----------
@@ -597,7 +702,13 @@ function startPHReverseEngine(deps, cfg, hooks) {
     if (wonOf(poc)) {
       earlyDisabled = true;
       leg.cycleWon = true;      // the cycle really did win; the trade already placed is the last one
+      recoveryLossStreak = 0;
       setRow(row, true, actual, true);
+      if (autoPaused && rec === leg) {
+        autoPaused = false; autoPauseMode = null; autoShadow = null;
+        log("Auto-pause cancelled: Deriv confirmed that the recovery contract actually won.");
+        if (!paused) endLeg(leg, "won");  // Manual Pause still freezes strategy progression until Resume.
+      }
       log("WARNING: that recovery trade was actually a WIN, so the early reading was wrong. It is switched off for the rest of this run, and the recovery cycle ends after the trade already placed.");
     } else {
       setRow(row, false, actual, true);
@@ -655,7 +766,11 @@ function startPHReverseEngine(deps, cfg, hooks) {
         // The open contract can settle during Pause, but the recovery state machine waits here until Resume.
         await waitWhilePaused();
         if (!running) return endLeg(leg, "stop");
-        if (won || leg.cycleWon) { return endLeg(leg, "won"); }
+        if (won || leg.cycleWon) {
+          recoveryLossStreak = 0;
+          return endLeg(leg, "won");
+        }
+        recoveryLossStreak++;
 
         // The selected recovery contract may have changed while paused. Apply it to the next attempt only.
         const selectedRule = recoveryRuleOf();
@@ -670,8 +785,14 @@ function startPHReverseEngine(deps, cfg, hooks) {
         // all later pattern-gated attempts use the Recovery strength settings.
         if (leg.trades >= 1) { leg.strength = true; leg.patternNeed = Math.max(0, Math.floor(cfg.recStrengthPattern || 0)); leg.confirmNeed = Math.max(1, Math.floor(cfg.recStrengthConfirm || 1)); }
         const nStake = recStake(leg);
+        // Respect the existing recovery-cycle, stake, balance and risk limits first.
+        // Auto-pause is only useful while another recovery trade is still permitted.
         const block = recBlock(leg, nStake);
         if (block) { return endLeg(leg, block.kind, block.msg); }
+        if (cfg.autoPauseLosses > 0 && recoveryLossStreak >= cfg.autoPauseLosses) {
+          enterAutoPause(leg);
+          return;
+        }
         if (cfg.immediate) {
           // Straight away: the next buy goes out BEFORE any screen work, using the quote prepared while this trade was open.
           nextBuy = { promise: buyOne(recoverySpec(recoveryRuleOf()), nStake) };
@@ -703,6 +824,11 @@ function startPHReverseEngine(deps, cfg, hooks) {
     const digit = Number(Number(t.quote).toFixed(cfg.pipDecimals).slice(-1));
     lastDigit = digit;
     if (hooks.tickDigit) hooks.tickDigit(digit);
+    if (running && autoPaused) {
+      processAutoPauseTick(digit);
+      emitState();
+      return;                         // do not let auto-pause ticks affect normal entry/recovery counters
+    }
     if (running) {
       if (rec) {
         if (rec.phase === "winning" && !rec.placing) {
@@ -744,6 +870,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
       st.entryCount = 0;
       if (rec && rec.phase === "winning") rec.patCount = 0;
       if (rec && rec.phase === "confirm") rec.count = 0;
+      if (autoPaused && autoPauseMode === "shadow" && rec) resetShadowWatcher(rec);
     }
     quotes.clear();
     setQuotes(lastWanted);
@@ -777,6 +904,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
     if (!running || ended || !paused) return;
     paused = false;
     releasePauseWaiters();
+    if (rec && rec.cycleWon) endLeg(rec, "won");
     refreshQuotes();
     log("Bot resumed from its previous stage.");
     emitState();
@@ -787,17 +915,38 @@ function startPHReverseEngine(deps, cfg, hooks) {
     const oldRecovery = cfg.recoveryContract;
     const oldPattern = cfg.recPattern, oldConfirm = cfg.recConfirm;
     const oldStrengthPattern = cfg.recStrengthPattern, oldStrengthConfirm = cfg.recStrengthConfirm;
+    const oldRecDuration = cfg.recDuration, oldImmediate = cfg.immediate, oldAutoPauseLosses = cfg.autoPauseLosses;
     ["symbol", "pipDecimals", "recoveryContract", "recPattern", "recConfirm", "recStrengthPattern", "recStrengthConfirm",
-      "mult", "maxRec", "recDuration", "maxStake", "afterLimit", "recoveryEnabled", "immediate", "fastRecovery", "hardStop"].forEach((key) => {
+      "mult", "maxRec", "recDuration", "maxStake", "afterLimit", "autoPauseLosses", "recoveryEnabled", "immediate", "fastRecovery", "hardStop"].forEach((key) => {
       if (next[key] !== undefined) cfg[key] = next[key];
     });
     const marketChanged = oldSymbol !== cfg.symbol;
     const recoveryChanged = oldRecovery !== cfg.recoveryContract || oldPattern !== cfg.recPattern || oldConfirm !== cfg.recConfirm ||
-      oldStrengthPattern !== cfg.recStrengthPattern || oldStrengthConfirm !== cfg.recStrengthConfirm;
+      oldStrengthPattern !== cfg.recStrengthPattern || oldStrengthConfirm !== cfg.recStrengthConfirm || oldRecDuration !== cfg.recDuration;
     if (marketChanged) {
       st.entryCount = 0; lastDigit = null;
+      if (autoPaused) {
+        // A volatility change made during manual Pause cancels the auto-pause watcher
+        // and abandons the pending recovery sequence; the bot returns to fresh entry conditions.
+        autoPaused = false; autoPauseMode = null; autoShadow = null;
+        recoveryLossStreak = 0;
+        rec = null; recQueue.length = 0;
+        st.carry = 0;
+        setMode("waiting");
+      }
     }
-    if (rec && rec.phase !== "open" && (marketChanged || recoveryChanged)) {
+    if (autoPaused && rec && oldAutoPauseLosses !== cfg.autoPauseLosses && cfg.autoPauseLosses === 0) {
+      autoPaused = false; autoPauseMode = null; autoShadow = null; recoveryLossStreak = 0;
+      rec.phase = "winning"; rec.patCount = 0; rec.count = 0; rec.placing = false;
+      log("Auto-pause disabled in the recovery settings. The bot will continue waiting for its normal recovery pattern.");
+    }
+    if (autoPaused && rec && (recoveryChanged || oldImmediate !== cfg.immediate)) {
+      const selectedRule = recoveryRuleOf();
+      rec.contract = selectedRule.contract; rec.barrier = selectedRule.recBarrier; rec.label = selectedRule.name + " " + selectedRule.recBarrier;
+      if (cfg.immediate) { autoPauseMode = "immediate"; autoShadow = null; }
+      else { autoPauseMode = "shadow"; autoShadow = null; }
+    }
+    if (rec && rec.phase !== "open" && (marketChanged || recoveryChanged) && !autoPaused) {
       const r = recoveryRuleOf();
       rec.contract = r.contract; rec.barrier = r.recBarrier; rec.label = r.name + " " + r.recBarrier;
       rec.phase = "winning"; rec.patCount = 0; rec.count = 0; rec.placing = false;
@@ -806,6 +955,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
       if (!rec.strength) { rec.patternNeed = Math.max(1, Math.floor(cfg.recPattern || 1)); rec.confirmNeed = Math.max(1, Math.floor(cfg.recConfirm || 1)); }
       else { rec.patternNeed = Math.max(1, Math.floor(cfg.recStrengthPattern || 1)); rec.confirmNeed = Math.max(1, Math.floor(cfg.recStrengthConfirm || 1)); }
     }
+    if (autoPaused && autoPauseMode === "shadow" && rec && (recoveryChanged || oldImmediate !== cfg.immediate)) resetShadowWatcher(rec);
     setQuotes([]);
     emitState();
     return true;
@@ -822,6 +972,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
       if (!running) return;
       paused = false; releasePauseWaiters();
       running = false;
+      autoPaused = false; autoPauseMode = null; autoShadow = null;
       recQueue.length = 0;
       setQuotes([]);
       if (rec && (rec.phase === "confirm" || rec.phase === "winning")) rec = null;
