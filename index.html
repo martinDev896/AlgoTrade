@@ -675,6 +675,8 @@
                 <input id="phr-mult" type="number" min="1" max="10" step="0.1" value="2" class="trade-input ch3" /></label>
               <label class="fld" title="Most recovery trades in one recovery cycle"><span>Max recovery trades</span>
                 <input id="phr-maxrec" type="number" min="1" max="30" step="1" value="3" class="trade-input ch2" /></label>
+              <label class="fld" title="Automatically pause after this many consecutive losing recovery trades. Set 0 to disable auto-pause."><span>Auto-pause after recovery losses</span>
+                <input id="phr-autopause-losses" type="number" min="0" max="30" step="1" value="2" class="trade-input ch2" /></label>
               <label class="fld" title="Contract length of the recovery contracts, in ticks"><span>Recovery ticks</span>
                 <input id="phr-recdur" type="number" min="1" max="10" step="1" value="1" class="trade-input ch2" /></label>
               <label class="fld" title="No trade above this stake is ever placed"><span>Max stake</span>
