@@ -53,7 +53,10 @@ function startPHReverseEngine(deps, cfg, hooks) {
   // (unless the "when the limit is reached" setting says otherwise).
   const rows = [];                 // every contract bought: the trade history
   let rowSeq = 0;
-  let running = true, ended = false;
+  let running = true, ended = false, paused = false;
+  let pauseWaiters = [];
+  function releasePauseWaiters() { const waiters = pauseWaiters; pauseWaiters = []; waiters.forEach((resolve) => resolve()); }
+  function waitWhilePaused() { return paused ? new Promise((resolve) => pauseWaiters.push(resolve)) : Promise.resolve(); }
   let entryBusy = false;           // an entry cycle (two contracts) is in progress
   let activeOps = 0;               // entry cycles / recovery loops currently executing
   let inflight = 0;                // contracts bought and not yet confirmed
@@ -74,11 +77,11 @@ function startPHReverseEngine(deps, cfg, hooks) {
   const recoverySpec = (r) => ({ side: r.side, contract: r.contract, barrier: r.recBarrier, label: r.name + " " + r.recBarrier, duration: cfg.recDuration });
   const specLoses = (spec, d) => (spec.contract === "DIGITOVER" ? !(d > spec.barrier) : !(d < spec.barrier));
   const ruleOf = (side) => (side === "OVER" ? OVER : UNDER);
-  // Reverse recovery mapping: a lost Over 3 is recovered with Under 5;
-  // a lost Under 6 is recovered with Over 4. The initial entry rules remain unchanged.
-  const recoveryRuleOf = (initialSide) => initialSide === "OVER"
-    ? { side: "UNDER", contract: "DIGITUNDER", recBarrier: 5, name: "Under" }
-    : { side: "OVER", contract: "DIGITOVER", recBarrier: 4, name: "Over" };
+  // Recovery is selected by the user and applies to whichever initial side loses.
+  // The initial Over 3 + Under 6 entry rules remain unchanged.
+  const recoveryRuleOf = () => cfg.recoveryContract === "OVER4"
+    ? { side: "OVER", contract: "DIGITOVER", recBarrier: 4, name: "Over" }
+    : { side: "UNDER", contract: "DIGITUNDER", recBarrier: 5, name: "Under" };
   const recStake = (leg) => round2(S * Math.pow(cfg.mult, leg.level));
 
   // ---------- Totals (always recomputed from the history, so they can never drift) ----------
@@ -101,7 +104,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
       else { curStake = rec.openStake || recStake(rec); nextRec = round2(S * Math.pow(cfg.mult, rec.level + 1)); }
     }
     return {
-      mode: st.mode, running: running, reconnecting: reconnectNoticeOn,
+      mode: st.mode, paused: paused, running: running, reconnecting: reconnectNoticeOn,
       symbol: cfg.symbol, lastDigit: lastDigit,
       entryCount: st.mode === "waiting" ? Math.min(st.entryCount, cfg.nEntry) : 0, entryNeed: cfg.nEntry,
       patCount: rec && rec.phase === "winning" ? Math.min(rec.patCount, rec.patternNeed) : 0, patNeed: rec ? rec.patternNeed : PAT,
@@ -219,6 +222,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
     const sentEpoch = Math.floor(Date.now() / 1000);
     let lastErr = null;
     for (let attempt = 0; attempt < 6; attempt++) {
+      if (ctx) await waitWhilePaused();
       await waitForConnection();
       if (ctx && !running) throw stopAbortError();                 // Stop was pressed before the buy left
       try {
@@ -305,18 +309,18 @@ function startPHReverseEngine(deps, cfg, hooks) {
     });
   }
   function desiredQuotes() {
-    if (!running || ended) return [];
+    if (!running || ended || paused) return [];
     const out = [];
     if (rec) {
-      if (rec.phase !== "open") out.push({ spec: recoverySpec(recoveryRuleOf(rec.side)), stake: recStake(rec) });
+      if (rec.phase !== "open") out.push({ spec: recoverySpec(recoveryRuleOf()), stake: recStake(rec) });
       else if (rec.phase === "open" && cfg.immediate) {
         const nx = round2(S * Math.pow(cfg.mult, rec.level + 1));   // the stake used if this trade loses
-        if (rec.trades < cfg.maxRec && nx <= cfg.maxStake) out.push({ spec: recoverySpec(recoveryRuleOf(rec.side)), stake: nx });
+        if (rec.trades < cfg.maxRec && nx <= cfg.maxStake) out.push({ spec: recoverySpec(recoveryRuleOf()), stake: nx });
       }
     } else if (entryBusy) {
       if (cfg.recoveryEnabled) {            // whichever side loses will need its recovery quote
         const nx = round2(S * Math.pow(cfg.mult, st.carry + 1));
-        if (nx <= cfg.maxStake) [OVER, UNDER].forEach((r) => out.push({ spec: recoverySpec(recoveryRuleOf(r.side)), stake: nx }));
+        if (nx <= cfg.maxStake) [OVER, UNDER].forEach((r) => out.push({ spec: recoverySpec(recoveryRuleOf()), stake: nx }));
       }
     } else if (st.mode === "waiting") {
       [OVER, UNDER].forEach((r) => out.push({ spec: initialSpec(r), stake: S }));
@@ -344,6 +348,8 @@ function startPHReverseEngine(deps, cfg, hooks) {
           if (!res.proposal) throw new Error((res.error && res.error.message) || "No price available for this trade.");
           proposal = res.proposal;
         }
+        await waitWhilePaused();
+        if (!running) throw stopAbortError();
         const tb = now();
         const r = await sendSafe({ buy: proposal.id, price: proposal.ask_price }, { contract: spec.contract, stake: stake });
         parts.push("buy " + ms(tb, now()));
@@ -450,11 +456,11 @@ function startPHReverseEngine(deps, cfg, hooks) {
 
   // ---------- Ending ----------
   function maybeEnd() { if (!running && !ended && activeOps === 0 && inflight === 0) end(); }
-  function stopWith(msg) { if (msg) log(msg); running = false; }
+  function stopWith(msg) { if (msg) log(msg); running = false; paused = false; releasePauseWaiters(); }
   function end() {
     if (ended) return;
     ended = true;
-    running = false;
+    running = false; paused = false; releasePauseWaiters();
     if (offTick) offTick();
     if (offReconnect) offReconnect();
     if (watchdog) clearInterval(watchdog);
@@ -470,12 +476,12 @@ function startPHReverseEngine(deps, cfg, hooks) {
 
   // ---------- Recovery legs ----------
   function newLeg(side) {
-    const r = recoveryRuleOf(side);
+    const r = recoveryRuleOf();
     return { side: side, contract: r.contract, barrier: r.recBarrier, label: r.name + " " + r.recBarrier,
-      level: 0, trades: 0, patternNeed: PAT, confirmNeed: cfg.recConfirm, strength: false, phase: "winning", patCount: 0, count: 0, placing: false, openStake: 0, cycleWon: false };
+      level: 0, trades: 0, patternNeed: Math.max(1, Math.floor(cfg.recPattern || 1)), confirmNeed: cfg.recConfirm, strength: false, phase: "winning", patCount: 0, count: 0, placing: false, openStake: 0, cycleWon: false };
   }
   // Preferred winning digits for the reverse recovery contract.
-  const qualifies = (leg, d) => !specLoses(recoverySpec(recoveryRuleOf(leg.side)), d);
+  const qualifies = (leg, d) => !specLoses(recoverySpec(recoveryRuleOf()), d);
 
   // Take the next waiting recovery leg, or go back to waiting for a fresh entry.
   function activateNextOrWait() {
@@ -483,7 +489,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
     if (recQueue.length) {
       rec = recQueue.shift();
       rec.level = st.carry + 1;      // the loss that created this leg counts as one martingale step
-      rec.strength = false; rec.patternNeed = PAT; rec.confirmNeed = cfg.recConfirm;
+      rec.strength = false; rec.patternNeed = Math.max(1, Math.floor(cfg.recPattern || 1)); rec.confirmNeed = cfg.recConfirm;
       rec.phase = "winning"; rec.patCount = 0; rec.count = 0; rec.placing = false;
       setMode("recovery");
       const first = recStake(rec);
@@ -556,6 +562,10 @@ function startPHReverseEngine(deps, cfg, hooks) {
         return { spec: x.spec, won: won };
       }));
 
+      // Open entry contracts may settle while paused, but no next-stage strategy work proceeds until Resume.
+      await waitWhilePaused();
+      if (!running) return;
+
       // ----- outcome of the entry -----
       const lost = results.filter((r) => !r.won);
       if (results.length === 2 && lost.length === 0) {
@@ -606,7 +616,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
         leg.phase = "open";
         setMode("recovery");
         const stake = recStake(leg);
-        const spec = recoverySpec(recoveryRuleOf(leg.side));
+        const spec = recoverySpec(recoveryRuleOf());
         if (!nextBuy) {
           if (bal.value === null) await refreshBalance();
           const block = recBlock(leg, stake);
@@ -642,7 +652,14 @@ function startPHReverseEngine(deps, cfg, hooks) {
           setRow(row, won, Number(first.profit) || 0, true);
         }
 
+        // The open contract can settle during Pause, but the recovery state machine waits here until Resume.
+        await waitWhilePaused();
+        if (!running) return endLeg(leg, "stop");
         if (won || leg.cycleWon) { return endLeg(leg, "won"); }
+
+        // The selected recovery contract may have changed while paused. Apply it to the next attempt only.
+        const selectedRule = recoveryRuleOf();
+        leg.contract = selectedRule.contract; leg.barrier = selectedRule.recBarrier; leg.label = selectedRule.name + " " + selectedRule.recBarrier;
 
         // ----- the recovery trade lost: martingale goes up, never down -----
         leg.level++;
@@ -657,7 +674,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
         if (block) { return endLeg(leg, block.kind, block.msg); }
         if (cfg.immediate) {
           // Straight away: the next buy goes out BEFORE any screen work, using the quote prepared while this trade was open.
-          nextBuy = { promise: buyOne(spec, nStake) };
+          nextBuy = { promise: buyOne(recoverySpec(recoveryRuleOf()), nStake) };
           lossSeenAt = seenAt;
           emitState();
           continue;
@@ -682,7 +699,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
 
   // ---------- Ticks ----------
   offTick = deps.onTick(function (t) {
-    if (ended || t.symbol !== cfg.symbol) return;
+    if (ended || paused || t.symbol !== cfg.symbol) return;
     const digit = Number(Number(t.quote).toFixed(cfg.pipDecimals).slice(-1));
     lastDigit = digit;
     if (hooks.tickDigit) hooks.tickDigit(digit);
@@ -698,7 +715,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
           }
         } else if (rec.phase === "confirm" && !rec.placing) {
           // Stage 2: require consecutive digits that LOSE the recovery contract.
-          if (specLoses(recoverySpec(recoveryRuleOf(rec.side)), digit)) {
+          if (specLoses(recoverySpec(recoveryRuleOf()), digit)) {
             rec.count++;
             if (rec.count >= rec.confirmNeed) {
               // Start the purchase immediately from this tick callback; do not wait for another tick.
@@ -723,9 +740,11 @@ function startPHReverseEngine(deps, cfg, hooks) {
   // After a reconnect: ticks were missed (confirmation counts must be built from fresh digits) and the old price
   // quotes belonged to the old connection.
   offReconnect = deps.onReconnect ? deps.onReconnect(function () {
-    st.entryCount = 0;
-    if (rec && rec.phase === "winning") rec.patCount = 0;
-    if (rec && rec.phase === "confirm") rec.count = 0;
+    if (!paused) {
+      st.entryCount = 0;
+      if (rec && rec.phase === "winning") rec.patCount = 0;
+      if (rec && rec.phase === "confirm") rec.count = 0;
+    }
     quotes.clear();
     setQuotes(lastWanted);
     refreshBalance();
@@ -741,16 +760,67 @@ function startPHReverseEngine(deps, cfg, hooks) {
   refreshQuotes();
   refreshBalance();
   emitState();
+  const selectedAtStart = recoveryRuleOf();
   log("Started: after " + cfg.nEntry + " digit(s) in a row with no 4 or 5, buy Over 3 + Under 6 (stake " + S.toFixed(2) + ", " + cfg.duration + " tick(s)). " +
       (cfg.recoveryEnabled
-        ? "Recovery: Over 3 -> Under 5, Under 6 -> Over 4; wait for " + PAT + " winning digit(s), then " + cfg.recConfirm + " losing/confirming digit(s); " + (cfg.immediate ? "immediate" : "confirmed") + " re-buys, max " + cfg.maxRec + " trades."
+        ? "Recovery contract: " + selectedAtStart.name + " " + selectedAtStart.recBarrier + " for either losing side; wait for " + PAT + " winning digit(s), then " + cfg.recConfirm + " losing/confirming digit(s); " + (cfg.immediate ? "immediate" : "confirmed") + " re-buys, max " + cfg.maxRec + " trades."
         : "Recovery is off."));
+
+  function pauseBot() {
+    if (!running || ended || paused) return;
+    paused = true;
+    setQuotes([]);
+    log("Bot paused - all strategy tick counting and new purchases are frozen. Open contracts will still settle.");
+    emitState();
+  }
+  function resumeBot() {
+    if (!running || ended || !paused) return;
+    paused = false;
+    releasePauseWaiters();
+    refreshQuotes();
+    log("Bot resumed from its previous stage.");
+    emitState();
+  }
+  function updateConfig(next) {
+    if (!paused || !next) return false;
+    const oldSymbol = cfg.symbol;
+    const oldRecovery = cfg.recoveryContract;
+    const oldPattern = cfg.recPattern, oldConfirm = cfg.recConfirm;
+    const oldStrengthPattern = cfg.recStrengthPattern, oldStrengthConfirm = cfg.recStrengthConfirm;
+    ["symbol", "pipDecimals", "recoveryContract", "recPattern", "recConfirm", "recStrengthPattern", "recStrengthConfirm",
+      "mult", "maxRec", "recDuration", "maxStake", "afterLimit", "recoveryEnabled", "immediate", "fastRecovery", "hardStop"].forEach((key) => {
+      if (next[key] !== undefined) cfg[key] = next[key];
+    });
+    const marketChanged = oldSymbol !== cfg.symbol;
+    const recoveryChanged = oldRecovery !== cfg.recoveryContract || oldPattern !== cfg.recPattern || oldConfirm !== cfg.recConfirm ||
+      oldStrengthPattern !== cfg.recStrengthPattern || oldStrengthConfirm !== cfg.recStrengthConfirm;
+    if (marketChanged) {
+      st.entryCount = 0; lastDigit = null;
+    }
+    if (rec && rec.phase !== "open" && (marketChanged || recoveryChanged)) {
+      const r = recoveryRuleOf();
+      rec.contract = r.contract; rec.barrier = r.recBarrier; rec.label = r.name + " " + r.recBarrier;
+      rec.phase = "winning"; rec.patCount = 0; rec.count = 0; rec.placing = false;
+    }
+    if (rec) {
+      if (!rec.strength) { rec.patternNeed = Math.max(1, Math.floor(cfg.recPattern || 1)); rec.confirmNeed = Math.max(1, Math.floor(cfg.recConfirm || 1)); }
+      else { rec.patternNeed = Math.max(1, Math.floor(cfg.recStrengthPattern || 1)); rec.confirmNeed = Math.max(1, Math.floor(cfg.recStrengthConfirm || 1)); }
+    }
+    setQuotes([]);
+    emitState();
+    return true;
+  }
 
   return {
     done: done,
     snapshot: snapshot,
+    pause: pauseBot,
+    resume: resumeBot,
+    isPaused: function () { return paused; },
+    updateConfig: updateConfig,
     stop: function () {
       if (!running) return;
+      paused = false; releasePauseWaiters();
       running = false;
       recQueue.length = 0;
       setQuotes([]);
