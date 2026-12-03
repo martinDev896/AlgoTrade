@@ -18,6 +18,7 @@
 <script src="https://cdn.jsdelivr.net/npm/blockly@10.4.3/msg/en.js"></script>
 <link rel="stylesheet" href="css/style.css" />
 <link rel="stylesheet" href="css/sniper.css" />
+<link rel="stylesheet" href="css/ph-reverse.css" />
 <link rel="stylesheet" href="css/mobile-manual.css" />
 <link rel="stylesheet" href="css/bot-builder.css" />
 <link rel="stylesheet" href="css/pro-hedging.css" />
@@ -641,7 +642,7 @@
               <span>Trading <b id="phr-market-line">—</b></span>
               <span id="phr-banner" class="sniper-banner hidden"></span>
             </div>
-            <p class="sniper-hint"><b>Strategy:</b> after the chosen number of digits in a row with <b>no 4 or 5</b>, buy <b>Over 3</b> and <b>Under 6</b> together. A losing Over 3 side is recovered with <b>Under 4</b>; a losing Under 6 side is recovered with <b>Over 5</b>. Recovery uses a winning-digit streak followed by a losing-digit confirmation streak. A winning side is never recovered.</p>
+            <p class="sniper-hint"><b>Strategy:</b> after the chosen number of digits in a row with <b>no 4 or 5</b>, buy <b>Over 3</b> and <b>Under 6</b> together. Either losing side is recovered using the selected contract, <b>Over 4</b> or <b>Under 5</b>. Recovery uses a winning-digit streak followed by a losing-digit confirmation streak. A winning side is never recovered.</p>
 
             <div class="sniper-fieldrow">
               <span class="sniper-rowtitle">Entry parameters</span>
@@ -687,6 +688,12 @@
             </div>
             <p id="phr-preview" class="ph-preview"></p>
 
+            <div class="phr-recovery-choice" role="group" aria-label="Recovery contract">
+              <span class="phr-recovery-choice-label">Recovery contract</span>
+              <button id="phr-rec-over4" class="phr-rec-choice" type="button" aria-pressed="false">Over 4</button>
+              <button id="phr-rec-under5" class="phr-rec-choice active" type="button" aria-pressed="true">Under 5</button>
+            </div>
+
             <div class="sniper-options">
               <label for="phr-recovery" title="Off = a losing side is just recorded"><input id="phr-recovery" type="checkbox" checked /> Recovery</label>
               <label for="phr-immediate" title="After a recovery loss, buy the same recovery contract again at once, without waiting for confirmation digits"><input id="phr-immediate" type="checkbox" /> Immediate recovery</label>
@@ -696,6 +703,7 @@
 
             <div class="sniper-actions">
               <button id="phr-run" class="btn-buy btn-buy-green">▶ Run</button>
+              <button id="phr-pause" class="btn-buy phr-pause-btn" disabled>Ⅱ Pause</button>
               <button id="phr-stop" class="btn-buy btn-buy-red" disabled>■ Stop</button>
             </div>
             <div id="phr-msg" class="sniper-msg hidden"></div>
