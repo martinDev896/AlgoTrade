@@ -27,3 +27,5 @@
   #tab-ph-reverse .phr-rec-choice { flex: 1 1 110px; }
   #tab-ph-reverse .sniper-actions { flex-wrap: wrap; }
 }
+
+#tab-ph-reverse .phr-auto-paused-chip { background: #FCE7E7; color: #9B1C1C; border-color: #E6A3A3; }
