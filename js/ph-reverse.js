@@ -25,7 +25,8 @@
     pattern: $("phr-pattern"), confirm: $("phr-confirm"), strengthPattern: $("phr-strength-pattern"), strengthConfirm: $("phr-strength-confirm"), mult: $("phr-mult"), maxRec: $("phr-maxrec"), recDur: $("phr-recdur"),
     maxStake: $("phr-maxstake"), afterLimit: $("phr-afterlimit"),
     recovery: $("phr-recovery"), immediate: $("phr-immediate"), fast: $("phr-fast"), hardStop: $("phr-hardstop"),
-    preview: $("phr-preview"), run: $("phr-run"), stop: $("phr-stop"), msg: $("phr-msg"),
+    preview: $("phr-preview"), run: $("phr-run"), pause: $("phr-pause"), stop: $("phr-stop"), msg: $("phr-msg"),
+    recOver4: $("phr-rec-over4"), recUnder5: $("phr-rec-under5"),
     mode: $("phr-mode"), digitNow: $("phr-digit-now"), digits: $("phr-digits"),
     entryTxt: $("phr-entry-txt"), entryBar: $("phr-entry-bar"),
     patLabel: $("phr-pat-label"), patTxt: $("phr-pat-txt"), patBar: $("phr-pat-bar"),
@@ -37,8 +38,11 @@
     digitsLabel: $("phr-digits-label"), digitsNote: $("phr-digits-note"), digitsRow: $("phr-digits-row"),
   };
 
-  const SETTINGS = [el.marketSelect, el.widgetMarket, el.stake, el.duration, el.nDigits, el.tp, el.sl, el.pattern, el.confirm, el.strengthPattern, el.strengthConfirm, el.mult, el.maxRec, el.recDur,
+  const ENTRY_SETTINGS = [el.stake, el.duration, el.nDigits, el.tp, el.sl];
+  const RECOVERY_SETTINGS = [el.pattern, el.confirm, el.strengthPattern, el.strengthConfirm, el.mult, el.maxRec, el.recDur,
     el.maxStake, el.afterLimit, el.recovery, el.immediate, el.fast, el.hardStop];
+  const MARKET_SETTINGS = [el.marketSelect, el.widgetMarket];
+  let selectedRecovery = "UNDER5";
 
   let session = null;
   let lastCfg = null;
@@ -235,7 +239,7 @@
   }
   function onMarketPicked(sel) {
     const symbol = sel.value;
-    if (!symbol || session) return;
+    if (!symbol || (session && !(session.isPaused && session.isPaused()))) return;
     const meta = symbolMeta(symbol);
     if (typeof selectSymbol === "function") selectSymbol(symbol, meta ? meta.displayName : symbol);
   }
@@ -279,7 +283,7 @@
       stake: num(el.stake), duration: num(el.duration), nEntry: num(el.nDigits), tp: num(el.tp), sl: num(el.sl),
       recoveryEnabled: !!el.recovery.checked, immediate: !!el.immediate.checked, fastRecovery: !!el.fast.checked, hardStop: !!el.hardStop.checked,
       recPattern: num(el.pattern), recConfirm: num(el.confirm), recStrengthPattern: num(el.strengthPattern), recStrengthConfirm: num(el.strengthConfirm), mult: num(el.mult), maxRec: num(el.maxRec), recDuration: num(el.recDur),
-      maxStake: num(el.maxStake), afterLimit: el.afterLimit.value,
+      maxStake: num(el.maxStake), afterLimit: el.afterLimit.value, recoveryContract: selectedRecovery,
     };
     let err = null;
     if (!(cfg.stake >= 0.35)) err = "Initial stake must be at least 0.35.";
@@ -334,17 +338,35 @@
     if (e.detail.bot === "phreverse") return;
     running[e.detail.bot] = !!e.detail.running;
     otherRunning = running.overunder ? "Over/Under" : running.evenodd ? "Even/Odd" : running.prohedging2 ? "Pro Hedging 2" : running.prohedging ? "Pro Hedging" : null;
-    setRunningUI(!!session);
+    setRunningUI(!!session, !!(session && session.isPaused && session.isPaused()));
   });
   const announce = (on) => document.dispatchEvent(new CustomEvent("algotrade:sniper-run-state", { detail: { bot: "phreverse", running: on } }));
 
-  function setRunningUI(on) {
+  function setRunningUI(on, pausedState) {
+    const canEditRecovery = !on || !!pausedState;
     el.run.disabled = on || !!otherRunning;
     el.run.title = otherRunning && !on ? "The " + otherRunning + " bot is running. Stop it first." : "";
+    el.pause.disabled = !on;
+    el.pause.textContent = pausedState ? "▶ Resume" : "Ⅱ Pause";
     el.stop.disabled = !on;
-    SETTINGS.forEach((x) => { x.disabled = on || ((x === el.marketSelect || x === el.widgetMarket) && !!otherRunning); });
-    el.marketSelect.title = el.widgetMarket.title = on ? "Stop the running bot to change market" : "";
+    ENTRY_SETTINGS.forEach((x) => { x.disabled = on; });
+    RECOVERY_SETTINGS.forEach((x) => { x.disabled = !canEditRecovery; });
+    MARKET_SETTINGS.forEach((x) => { x.disabled = (on && !pausedState) || (!on && !!otherRunning); });
+    const choiceDisabled = on && !pausedState;
+    [el.recOver4, el.recUnder5].forEach((x) => { x.disabled = choiceDisabled; });
+    el.marketSelect.title = el.widgetMarket.title = on && !pausedState ? "Pause the bot to change market" : "";
   }
+
+  function paintRecoveryChoice() {
+    const over = selectedRecovery === "OVER4";
+    el.recOver4.classList.toggle("active", over);
+    el.recUnder5.classList.toggle("active", !over);
+    el.recOver4.setAttribute("aria-pressed", over ? "true" : "false");
+    el.recUnder5.setAttribute("aria-pressed", over ? "false" : "true");
+  }
+  el.recOver4.addEventListener("click", () => { if (session && !(session.isPaused && session.isPaused())) return; selectedRecovery = "OVER4"; paintRecoveryChoice(); });
+  el.recUnder5.addEventListener("click", () => { if (session && !(session.isPaused && session.isPaused())) return; selectedRecovery = "UNDER5"; paintRecoveryChoice(); });
+  paintRecoveryChoice();
 
   // ==========================================================
   // Dashboard
@@ -362,8 +384,9 @@
   function render(s) {
     // mode chip
     const stopped = s.mode === "stopped";
-    el.mode.textContent = s.reconnecting ? "Reconnecting…" : MODE_TEXT[s.mode] || "Stopped";
-    el.mode.className = "sniper-chip" + (s.reconnecting ? " warn" : !stopped ? " running" : "");
+    el.mode.textContent = s.paused ? "Paused" : (s.reconnecting ? "Reconnecting…" : MODE_TEXT[s.mode] || "Stopped");
+    el.mode.className = "sniper-chip" + (s.paused ? " phr-paused-chip" : s.reconnecting ? " warn" : !stopped ? " running" : "");
+    if (session) setRunningUI(true, !!s.paused);
 
     // entry confirmation
     const waiting = s.mode === "waiting";
@@ -422,7 +445,7 @@
 
   function resetDash(cfg) {
     el.histBody.innerHTML = ""; rowEls.clear(); el.histEmpty.classList.remove("hidden");
-    render({ mode: "waiting", reconnecting: false, entryCount: 0, entryNeed: cfg.nEntry, patCount: 0, patNeed: cfg.recPattern,
+    render({ mode: "waiting", paused: false, reconnecting: false, entryCount: 0, entryNeed: cfg.nEntry, patCount: 0, patNeed: cfg.recPattern,
       recCount: 0, recNeed: cfg.recConfirm, recPhase: null, recContract: null, recTrades: 0, maxRec: cfg.maxRec,
       level: 0, stake: cfg.stake, nextRecStake: Math.round(cfg.stake * cfg.mult * 100) / 100,
       bought: 0, wins: 0, losses: 0, open: 0, profit: 0, estimated: false, tp: cfg.tp, sl: cfg.sl });
@@ -480,6 +503,20 @@
       trade: upsertRow,
       finished: () => { session = null; announce(false); setRunningUI(false); },
     });
+    setRunningUI(true, false);
+  });
+
+  el.pause.addEventListener("click", () => {
+    if (!session) return;
+    if (session.isPaused && session.isPaused()) {
+      const cfg = readConfig();
+      if (!cfg) return;
+      if (session.updateConfig && !session.updateConfig(cfg)) return;
+      lastCfg = cfg;
+      session.resume();
+    } else if (session.pause) {
+      session.pause();
+    }
   });
 
   el.stop.addEventListener("click", () => { if (session) session.stop(); });
