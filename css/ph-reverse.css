@@ -1,0 +1,29 @@
+/* PH Reverse-only controls. Existing shared layout and dashboard styling remain in their original stylesheets. */
+#tab-ph-reverse .phr-recovery-choice {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 0.55rem;
+  margin: 0.25rem 0 0.85rem;
+}
+#tab-ph-reverse .phr-recovery-choice-label {
+  flex: 0 0 100%; font-size: 0.78rem; font-weight: 700; color: #6B7280;
+}
+#tab-ph-reverse .phr-rec-choice {
+  min-width: 88px; min-height: 38px; padding: 0.48rem 0.9rem;
+  border: 1px solid #D1D5DB; border-radius: 8px; background: #F9FAFB;
+  color: #374151; font: inherit; font-size: 0.82rem; font-weight: 700;
+  cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+}
+#tab-ph-reverse .phr-rec-choice.active {
+  color: #FFFFFF; background: #5B4636; border-color: #5B4636;
+}
+#tab-ph-reverse .phr-rec-choice:disabled { opacity: 0.5; cursor: not-allowed; }
+#tab-ph-reverse .phr-pause-btn {
+  background: #F4C542; border: 1px solid #D6A91B; color: #28220E;
+}
+#tab-ph-reverse .phr-pause-btn:hover:not(:disabled) { background: #E9B92C; }
+#tab-ph-reverse .phr-pause-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+#tab-ph-reverse .phr-paused-chip { background: #FFF2C2; color: #765500; border-color: #E7C45A; }
+@media (max-width: 480px) {
+  #tab-ph-reverse .phr-recovery-choice { gap: 0.45rem; }
+  #tab-ph-reverse .phr-rec-choice { flex: 1 1 110px; }
+  #tab-ph-reverse .sniper-actions { flex-wrap: wrap; }
+}
