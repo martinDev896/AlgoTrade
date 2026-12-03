@@ -22,7 +22,7 @@
   const el = {
     marketLine: $("ph-market-line"), banner: $("ph-banner"), marketSelect: $("ph-market-select"),
     stake: $("ph-stake"), duration: $("ph-duration"), nDigits: $("ph-ndigits"), tp: $("ph-tp"), sl: $("ph-sl"),
-    pattern: $("ph-pattern"), confirm: $("ph-confirm"), strengthPattern: $("ph-strength-pattern"), strengthConfirm: $("ph-strength-confirm"), mult: $("ph-mult"), maxRec: $("ph-maxrec"), recDur: $("ph-recdur"),
+    pattern: $("ph-pattern"), confirm: $("ph-confirm"), strengthPattern: $("ph-strength-pattern"), strengthConfirm: $("ph-strength-confirm"), autoPause: $("ph-auto-pause"), mult: $("ph-mult"), maxRec: $("ph-maxrec"), recDur: $("ph-recdur"),
     maxStake: $("ph-maxstake"), afterLimit: $("ph-afterlimit"),
     recovery: $("ph-recovery"), immediate: $("ph-immediate"), fast: $("ph-fast"), hardStop: $("ph-hardstop"),
     recoveryOver: $("ph-recovery-over"), recoveryUnder: $("ph-recovery-under"),
@@ -38,7 +38,7 @@
     digitsLabel: $("ph-digits-label"), digitsNote: $("ph-digits-note"), digitsRow: $("ph-digits-row"),
   };
 
-  const SETTINGS = [el.marketSelect, el.widgetMarket, el.stake, el.duration, el.nDigits, el.tp, el.sl, el.pattern, el.confirm, el.strengthPattern, el.strengthConfirm, el.mult, el.maxRec, el.recDur,
+  const SETTINGS = [el.marketSelect, el.widgetMarket, el.stake, el.duration, el.nDigits, el.tp, el.sl, el.pattern, el.confirm, el.strengthPattern, el.strengthConfirm, el.autoPause, el.mult, el.maxRec, el.recDur,
     el.maxStake, el.afterLimit, el.recovery, el.immediate, el.fast, el.hardStop];
 
   let session = null;
@@ -292,7 +292,7 @@
       currency: activeCurrency(), symbol: meta.symbol, pipDecimals: decimalPlacesFor(meta.pipSize),
       stake: num(el.stake), duration: num(el.duration), nEntry: num(el.nDigits), tp: num(el.tp), sl: num(el.sl),
       recoveryEnabled: !!el.recovery.checked, immediate: !!el.immediate.checked, fastRecovery: !!el.fast.checked, hardStop: !!el.hardStop.checked,
-      recPattern: num(el.pattern), recConfirm: num(el.confirm), recStrengthPattern: num(el.strengthPattern), recStrengthConfirm: num(el.strengthConfirm), mult: num(el.mult), maxRec: num(el.maxRec), recDuration: num(el.recDur),
+      recPattern: num(el.pattern), recConfirm: num(el.confirm), recStrengthPattern: num(el.strengthPattern), recStrengthConfirm: num(el.strengthConfirm), autoPauseLosses: num(el.autoPause), mult: num(el.mult), maxRec: num(el.maxRec), recDuration: num(el.recDur),
       maxStake: num(el.maxStake), afterLimit: el.afterLimit.value, recoverySide: selectedRecoverySide,
     };
     let err = null;
@@ -304,6 +304,7 @@
     else if (!int(el.confirm) || cfg.recConfirm < 1 || cfg.recConfirm > 20) err = "Confirm digits must be a whole number from 1 to 20.";
     else if (!int(el.strengthPattern) || cfg.recStrengthPattern < 0 || cfg.recStrengthPattern > 20) err = "Recovery strength losing digits must be a whole number from 0 to 20 (0 = off).";
     else if (!int(el.strengthConfirm) || cfg.recStrengthConfirm < 1 || cfg.recStrengthConfirm > 20) err = "Recovery strength confirm digits must be a whole number from 1 to 20.";
+    else if (!int(el.autoPause) || cfg.autoPauseLosses < 0 || cfg.autoPauseLosses > 30) err = "Auto-pause losses must be a whole number from 0 to 30 (0 = off).";
     else if (!(cfg.mult >= 1 && cfg.mult <= 10)) err = "Multiplier must be between 1 and 10.";
     else if (!int(el.maxRec) || cfg.maxRec < 1 || cfg.maxRec > 30) err = "Max recovery trades must be a whole number from 1 to 30.";
     else if (!int(el.recDur) || cfg.recDuration < 1 || cfg.recDuration > 10) err = "Recovery ticks must be a whole number from 1 to 10.";
@@ -369,7 +370,7 @@
   // ==========================================================
   // Dashboard
   // ==========================================================
-  const MODE_TEXT = { waiting: "Waiting", entry: "Entry", recovery: "Recovery", paused: "Paused", stopped: "Stopped" };
+  const MODE_TEXT = { waiting: "Waiting", entry: "Entry", recovery: "Recovery", "auto-paused": "Auto-paused", paused: "Paused", stopped: "Stopped" };
   function setBar(barEl, count, need, state) {
     barEl.className = "ph-bar" + (state ? " " + state : "");
     barEl.firstElementChild.style.width = need > 0 ? Math.round((count / need) * 100) + "%" : "0%";
@@ -383,7 +384,7 @@
     // mode chip
     const stopped = s.mode === "stopped";
     el.mode.textContent = s.reconnecting ? "Reconnecting…" : MODE_TEXT[s.mode] || "Stopped";
-    el.mode.className = "sniper-chip" + (s.reconnecting ? " warn" : !stopped ? " running" : "");
+    el.mode.className = "sniper-chip" + (s.reconnecting || s.autoPaused ? " warn" : !stopped ? " running" : "");
 
     // entry confirmation
     const waiting = s.mode === "waiting";
