@@ -75,6 +75,8 @@ function startHedgeEngine(deps, cfg, hooks) {
   const rows = [];                 // every contract bought: the trade history
   let rowSeq = 0;
   let running = true, paused = false, ended = false;
+  let autoPaused = false, autoPauseKind = null, recoveryLossStreak = 0;
+  let shadow = null;
   let resumeWaiters = [];
   function waitWhilePaused() {
     if (!paused || !running) return Promise.resolve();
@@ -125,7 +127,7 @@ function startHedgeEngine(deps, cfg, hooks) {
       else { curStake = rec.openStake || recStake(rec); nextRec = round2(S * Math.pow(cfg.mult, rec.level + 1)); }
     }
     return {
-      mode: paused ? "paused" : st.mode, running: running, paused: paused, reconnecting: reconnectNoticeOn,
+      mode: paused ? "paused" : (autoPaused ? "auto-paused" : st.mode), autoPaused: autoPaused, autoPauseKind: autoPauseKind, running: running, paused: paused, reconnecting: reconnectNoticeOn,
       symbol: cfg.symbol, lastDigit: lastDigit,
       entryCount: st.mode === "waiting" ? Math.min(st.entryCount, cfg.nEntry) : 0, entryNeed: cfg.nEntry,
       patCount: rec && rec.phase === "pattern" ? Math.min(rec.patCount, rec.patternNeed) : 0, patNeed: rec ? rec.patternNeed : PAT,
@@ -674,6 +676,7 @@ function startHedgeEngine(deps, cfg, hooks) {
         if (won || leg.cycleWon) { return endLeg(leg, "won"); }
 
         // ----- the recovery trade lost: martingale goes up, never down -----
+        recoveryLossStreak++;
         leg.level++;
         const hit = limitHit();
         if (hit) { return endLeg(leg, "stop", hit); }
@@ -681,6 +684,22 @@ function startHedgeEngine(deps, cfg, hooks) {
         // The first recovery uses the original pattern. Once that recovery loses,
         // all later pattern-gated attempts use the Recovery strength settings.
         if (leg.trades >= 1) { leg.strength = true; leg.patternNeed = Math.max(0, Math.floor(cfg.recStrengthPattern || 0)); leg.confirmNeed = Math.max(1, Math.floor(cfg.recStrengthConfirm || 1)); }
+        if (cfg.autoPauseLosses > 0 && recoveryLossStreak >= cfg.autoPauseLosses) {
+          autoPaused = true;
+          autoPauseKind = cfg.immediate ? "immediate" : "shadow";
+          shadow = null;
+          leg.placing = false;
+          if (cfg.immediate) {
+            leg.phase = "auto-immediate";
+            log("Automatic pause: " + recoveryLossStreak + " consecutive recovery losses. Purchases paused; waiting for the first winning digit to resume recovery immediately.");
+          } else {
+            leg.phase = "auto-shadow-pattern";
+            leg.patCount = 0; leg.count = 0;
+            log("Automatic pause: " + recoveryLossStreak + " consecutive recovery losses. Monitoring shadow recovery trades; no real contracts will be purchased until a shadow trade wins.");
+          }
+          emitState();
+          return;
+        }
         const nStake = recStake(leg);
         const block = recBlock(leg, nStake);
         if (block) { return endLeg(leg, block.kind, block.msg); }
@@ -721,7 +740,66 @@ function startHedgeEngine(deps, cfg, hooks) {
     if (hooks.tickDigit) hooks.tickDigit(digit);
     if (running && !paused) {
       if (rec) {
-        if (rec.phase === "pattern" && !rec.placing) {
+        if (autoPaused && autoPauseKind === "immediate" && rec.phase === "auto-immediate") {
+          if (qualifies(rec, digit)) {
+            autoPaused = false; autoPauseKind = null; rec.phase = "open"; rec.placing = true;
+            log("Automatic pause ended: winning digit " + digit + " confirmed. Resuming recovery on this tick.");
+            runRecovery(rec);
+          }
+        } else if (autoPaused && autoPauseKind === "shadow") {
+          // Shadow mode uses the same configured recovery pattern and confirmation,
+          // then observes the contract's exit digit after the configured duration.
+          if (shadow) {
+            shadow.remaining--;
+            if (shadow.remaining <= 0) {
+              const shadowWon = !specLoses(shadow.spec, digit);
+              shadow = null;
+              if (shadowWon) {
+                recoveryLossStreak = 0;
+                autoPaused = false; autoPauseKind = null;
+                rec.phase = rec.patternNeed > 0 ? "pattern" : "confirm";
+                rec.patCount = 0; rec.count = 0; rec.placing = false;
+                log("Shadow recovery trade won. Automatic pause ended; waiting for a fresh recovery pattern before the next real trade.");
+              } else {
+                rec.phase = "auto-shadow-pattern"; rec.patCount = 0; rec.count = 0;
+                log("Shadow recovery trade lost. Automatic pause continues; monitoring a fresh shadow pattern.");
+              }
+            }
+          } else if (rec.phase === "auto-shadow-pattern") {
+            if (rec.patternNeed > 0 && rec.patCount < rec.patternNeed) {
+              if (specLoses(selectedRecoverySpec(), digit)) rec.patCount++; else rec.patCount = 0;
+              if (rec.patCount >= rec.patternNeed) { rec.phase = "auto-shadow-confirm"; rec.count = 0; }
+            } else {
+              if (!specLoses(selectedRecoverySpec(), digit)) {
+                rec.count++;
+                if (rec.count >= rec.confirmNeed) {
+                  shadow = { spec: selectedRecoverySpec(), remaining: Math.max(1, Math.floor(cfg.recDuration || 1)) };
+                  rec.phase = "auto-shadow-open";
+                  log("Shadow recovery trade started. Observing " + shadow.remaining + " tick(s), with no purchase.");
+                }
+              } else if (rec.patternNeed > 0) {
+                rec.phase = "auto-shadow-pattern"; rec.patCount = Math.min(rec.patternNeed, rec.patCount + 1); rec.count = 0;
+              } else rec.count = 0;
+            }
+          } else if (rec.phase === "auto-shadow-confirm") {
+            if (!specLoses(selectedRecoverySpec(), digit)) {
+              rec.count++;
+              if (rec.count >= rec.confirmNeed) {
+                shadow = { spec: selectedRecoverySpec(), remaining: Math.max(1, Math.floor(cfg.recDuration || 1)) };
+                rec.phase = "auto-shadow-open";
+                log("Shadow recovery trade started. Observing " + shadow.remaining + " tick(s), with no purchase.");
+              }
+            } else if (rec.patternNeed > 0) {
+              if (rec.count === 0) {
+                rec.patCount++;
+                if (rec.patCount >= rec.patternNeed) rec.phase = "auto-shadow-confirm";
+              } else {
+                rec.phase = "auto-shadow-pattern"; rec.patCount = 1; rec.count = 0;
+                if (rec.patCount >= rec.patternNeed) rec.phase = "auto-shadow-confirm";
+              }
+            } else rec.count = 0;
+          }
+        } else if (rec.phase === "pattern" && !rec.placing) {
           // Pattern (before EVERY recovery trade): P LOSING digits in a row - digits that lose the recovery contract.
           // Any other digit starts the pattern count again. Once met, the confirm digits are checked from the NEXT digit.
           if (!qualifies(rec, digit)) rec.patCount++; else rec.patCount = 0;
@@ -784,7 +862,7 @@ function startHedgeEngine(deps, cfg, hooks) {
   emitState();
   log("Started: after " + cfg.nEntry + " digit(s) in a row with no 4 or 5, buy Over 3 + Under 6 (stake " + S.toFixed(2) + ", " + cfg.duration + " tick(s)). " +
       (cfg.recoveryEnabled
-        ? "Recovery contract: " + (cfg.recoverySide === "UNDER" ? "Under 7" : "Over 2") + "; " + (PAT > 0 ? PAT + " losing digit(s) then " : "") + cfg.recConfirm + " qualifying digit(s); " + (cfg.immediate ? "immediate" : "confirmed") + " re-buys, max " + cfg.maxRec + " trades."
+        ? "Recovery contract: " + (cfg.recoverySide === "UNDER" ? "Under 7" : "Over 2") + "; " + (PAT > 0 ? PAT + " losing digit(s) then " : "") + cfg.recConfirm + " qualifying digit(s); " + (cfg.immediate ? "immediate" : "confirmed") + " re-buys, max " + cfg.maxRec + " trades; auto-pause after " + (cfg.autoPauseLosses || 0) + " consecutive recovery losses."
         : "Recovery is off."));
 
   return {
@@ -813,9 +891,16 @@ function startHedgeEngine(deps, cfg, hooks) {
         if (!leg) return;
         const wasOpen = leg.phase === "open";
         leg.side = r.side; leg.contract = r.contract; leg.barrier = r.recBarrier; leg.label = r.name + " " + r.recBarrier;
-        if (!wasOpen) { leg.patCount = 0; leg.count = 0; leg.phase = leg.patternNeed > 0 ? "pattern" : "confirm"; }
+        if (!wasOpen) {
+          leg.patCount = 0; leg.count = 0;
+          if (!(autoPaused && autoPauseKind === "immediate")) leg.phase = leg.patternNeed > 0 ? "pattern" : "confirm";
+        }
       };
       updateLeg(rec); recQueue.forEach(updateLeg);
+      if (autoPaused && rec) {
+        shadow = null;
+        if (autoPauseKind === "shadow") { rec.phase = "auto-shadow-pattern"; rec.patCount = 0; rec.count = 0; }
+      }
       refreshQuotes(); emitState();
     },
     setMarket: function (symbol, pipDecimals) {
@@ -824,6 +909,14 @@ function startHedgeEngine(deps, cfg, hooks) {
       quotes.forEach(closeQuote); quotes.clear(); // quote keys do not include market symbol
       st.entryCount = 0;
       if (rec) { rec.patCount = 0; rec.count = 0; }
+      if (autoPaused) {
+        autoPaused = false; autoPauseKind = null; shadow = null; recoveryLossStreak = 0;
+        if (rec) rec = null;
+        recQueue.length = 0;
+        st.carry = 0;
+        setMode("waiting");
+        log("Market changed during manual pause. Automatic-pause monitoring cancelled; bot returned to initial entry conditions.");
+      }
       lastDigit = null;
       refreshQuotes(); emitState();
       log("Market changed while paused. Recovery/martingale state retained; digit confirmation restarted on the new market.");
