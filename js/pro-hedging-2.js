@@ -26,7 +26,7 @@
     marketLine: $("ph2-market-line"), banner: $("ph2-banner"), marketSelect: $("ph2-market-select"),
     stake: $("ph2-stake"), duration: $("ph2-duration"), skipRun: $("ph2-skiprun"), skipBetween: $("ph2-skipbetween"), tp: $("ph2-tp"), sl: $("ph2-sl"),
     pattern: $("ph2-pattern"), confirm: $("ph2-confirm"), strengthPattern: $("ph2-strength-pattern"), strengthConfirm: $("ph2-strength-confirm"), mult: $("ph2-mult"), maxRec: $("ph2-maxrec"), recDur: $("ph2-recdur"),
-    maxStake: $("ph2-maxstake"), afterLimit: $("ph2-afterlimit"),
+    maxStake: $("ph2-maxstake"), afterLimit: $("ph2-afterlimit"), autoPauseLosses: $("ph2-autopause-losses"),
     recovery: $("ph2-recovery"), immediate: $("ph2-immediate"), fast: $("ph2-fast"), hardStop: $("ph2-hardstop"),
     preview: $("ph2-preview"), run: $("ph2-run"), pause: $("ph2-pause"), stop: $("ph2-stop"),
     recOver2: $("ph2-rec-over2"), recUnder7: $("ph2-rec-under7"), msg: $("ph2-msg"),
@@ -42,7 +42,7 @@
   };
 
   const SETTINGS = [el.marketSelect, el.widgetMarket, el.stake, el.duration, el.skipRun, el.skipBetween, el.tp, el.sl, el.pattern, el.confirm, el.strengthPattern, el.strengthConfirm, el.mult, el.maxRec, el.recDur,
-    el.maxStake, el.afterLimit, el.recovery, el.immediate, el.fast, el.hardStop];
+    el.maxStake, el.afterLimit, el.autoPauseLosses, el.recovery, el.immediate, el.fast, el.hardStop];
 
   let session = null;
   let lastCfg = null;
@@ -287,7 +287,7 @@
       stake: num(el.stake), duration: num(el.duration), skipRun: num(el.skipRun), skipBetween: num(el.skipBetween), tp: num(el.tp), sl: num(el.sl),
       recoveryEnabled: !!el.recovery.checked, immediate: !!el.immediate.checked, fastRecovery: !!el.fast.checked, hardStop: !!el.hardStop.checked,
       recPattern: num(el.pattern), recConfirm: num(el.confirm), recStrengthPattern: num(el.strengthPattern), recStrengthConfirm: num(el.strengthConfirm), mult: num(el.mult), maxRec: num(el.maxRec), recDuration: num(el.recDur),
-      maxStake: num(el.maxStake), afterLimit: el.afterLimit.value,
+      maxStake: num(el.maxStake), afterLimit: el.afterLimit.value, autoPauseLosses: num(el.autoPauseLosses),
     };
     let err = null;
     if (!(cfg.stake >= 0.35)) err = "Initial stake must be at least 0.35.";
@@ -301,6 +301,7 @@
     else if (!int(el.strengthConfirm) || cfg.recStrengthConfirm < 1 || cfg.recStrengthConfirm > 20) err = "Recovery strength confirm digits must be a whole number from 1 to 20.";
     else if (!(cfg.mult >= 1 && cfg.mult <= 10)) err = "Multiplier must be between 1 and 10.";
     else if (!int(el.maxRec) || cfg.maxRec < 1 || cfg.maxRec > 30) err = "Max recovery trades must be a whole number from 1 to 30.";
+    else if (!int(el.autoPauseLosses) || cfg.autoPauseLosses < 0 || cfg.autoPauseLosses > 30) err = "Auto-pause losses must be a whole number from 0 to 30 (0 = off).";
     else if (!int(el.recDur) || cfg.recDuration < 1 || cfg.recDuration > 10) err = "Recovery ticks must be a whole number from 1 to 10.";
     else if (!(cfg.maxStake >= cfg.stake)) err = "Max stake cannot be below the initial stake.";
     else if (cfg.recoveryEnabled && Math.round(cfg.stake * cfg.mult * 100) / 100 > cfg.maxStake) err = "Max stake is below the first recovery stake (" + (Math.round(cfg.stake * cfg.mult * 100) / 100).toFixed(2) + "). Raise it or lower the multiplier.";
@@ -379,8 +380,8 @@
     if (session) setRunningUI(true, !!s.paused, s.mode);
     // mode chip
     const stopped = s.mode === "stopped";
-    el.mode.textContent = s.paused ? "Paused" : s.reconnecting ? "Reconnecting…" : MODE_TEXT[s.mode] || "Stopped";
-    el.mode.className = "sniper-chip" + (s.paused ? " warn" : s.reconnecting ? " warn" : !stopped ? " running" : "");
+    el.mode.textContent = s.paused ? "Paused" : s.autoPaused ? "Auto-paused" : s.reconnecting ? "Reconnecting…" : MODE_TEXT[s.mode] || "Stopped";
+    el.mode.className = "sniper-chip" + (s.paused || s.autoPaused ? " warn" : s.reconnecting ? " warn" : !stopped ? " running" : "");
 
     // entry confirmation
     const waiting = s.mode === "waiting";
@@ -448,7 +449,7 @@
   function resetDash(cfg) {
     el.histBody.innerHTML = ""; rowEls.clear(); el.histEmpty.classList.remove("hidden");
     render({ mode: "waiting", reconnecting: false, entrySkipLeft: cfg.skipRun, entrySkipNeed: cfg.skipRun, patCount: 0, patNeed: cfg.recPattern,
-      recCount: 0, recNeed: cfg.recConfirm, recPhase: null, recContract: null, recTrades: 0, maxRec: cfg.maxRec,
+      recCount: 0, recNeed: cfg.recConfirm, recPhase: null, recContract: null, recTrades: 0, maxRec: cfg.maxRec, autoPaused: false,
       level: 0, stake: cfg.stake, nextRecStake: Math.round(cfg.stake * cfg.mult * 100) / 100,
       bought: 0, wins: 0, losses: 0, open: 0, profit: 0, estimated: false, tp: cfg.tp, sl: cfg.sl });
   }
