@@ -23,7 +23,7 @@
     marketLine: $("phr-market-line"), banner: $("phr-banner"), marketSelect: $("phr-market-select"),
     stake: $("phr-stake"), duration: $("phr-duration"), nDigits: $("phr-ndigits"), tp: $("phr-tp"), sl: $("phr-sl"),
     pattern: $("phr-pattern"), confirm: $("phr-confirm"), strengthPattern: $("phr-strength-pattern"), strengthConfirm: $("phr-strength-confirm"), mult: $("phr-mult"), maxRec: $("phr-maxrec"), recDur: $("phr-recdur"),
-    maxStake: $("phr-maxstake"), afterLimit: $("phr-afterlimit"),
+    maxStake: $("phr-maxstake"), afterLimit: $("phr-afterlimit"), autoPauseLosses: $("phr-autopause-losses"),
     recovery: $("phr-recovery"), immediate: $("phr-immediate"), fast: $("phr-fast"), hardStop: $("phr-hardstop"),
     preview: $("phr-preview"), run: $("phr-run"), pause: $("phr-pause"), stop: $("phr-stop"), msg: $("phr-msg"),
     recOver4: $("phr-rec-over4"), recUnder5: $("phr-rec-under5"),
@@ -40,7 +40,7 @@
 
   const ENTRY_SETTINGS = [el.stake, el.duration, el.nDigits, el.tp, el.sl];
   const RECOVERY_SETTINGS = [el.pattern, el.confirm, el.strengthPattern, el.strengthConfirm, el.mult, el.maxRec, el.recDur,
-    el.maxStake, el.afterLimit, el.recovery, el.immediate, el.fast, el.hardStop];
+    el.maxStake, el.afterLimit, el.autoPauseLosses, el.recovery, el.immediate, el.fast, el.hardStop];
   const MARKET_SETTINGS = [el.marketSelect, el.widgetMarket];
   let selectedRecovery = "UNDER5";
 
@@ -284,6 +284,7 @@
       recoveryEnabled: !!el.recovery.checked, immediate: !!el.immediate.checked, fastRecovery: !!el.fast.checked, hardStop: !!el.hardStop.checked,
       recPattern: num(el.pattern), recConfirm: num(el.confirm), recStrengthPattern: num(el.strengthPattern), recStrengthConfirm: num(el.strengthConfirm), mult: num(el.mult), maxRec: num(el.maxRec), recDuration: num(el.recDur),
       maxStake: num(el.maxStake), afterLimit: el.afterLimit.value, recoveryContract: selectedRecovery,
+      autoPauseLosses: num(el.autoPauseLosses),
     };
     let err = null;
     if (!(cfg.stake >= 0.35)) err = "Initial stake must be at least 0.35.";
@@ -296,6 +297,7 @@
     else if (!int(el.strengthConfirm) || cfg.recStrengthConfirm < 1 || cfg.recStrengthConfirm > 20) err = "Recovery strength confirm digits must be a whole number from 1 to 20.";
     else if (!(cfg.mult >= 1 && cfg.mult <= 10)) err = "Multiplier must be between 1 and 10.";
     else if (!int(el.maxRec) || cfg.maxRec < 1 || cfg.maxRec > 30) err = "Max recovery trades must be a whole number from 1 to 30.";
+    else if (!int(el.autoPauseLosses) || cfg.autoPauseLosses < 0 || cfg.autoPauseLosses > 30) err = "Auto-pause recovery losses must be a whole number from 0 to 30 (0 disables it).";
     else if (!int(el.recDur) || cfg.recDuration < 1 || cfg.recDuration > 10) err = "Recovery ticks must be a whole number from 1 to 10.";
     else if (!(cfg.maxStake >= cfg.stake)) err = "Max stake cannot be below the initial stake.";
     else if (cfg.recoveryEnabled && Math.round(cfg.stake * cfg.mult * 100) / 100 > cfg.maxStake) err = "Max stake is below the first recovery stake (" + (Math.round(cfg.stake * cfg.mult * 100) / 100).toFixed(2) + "). Raise it or lower the multiplier.";
@@ -384,8 +386,8 @@
   function render(s) {
     // mode chip
     const stopped = s.mode === "stopped";
-    el.mode.textContent = s.paused ? "Paused" : (s.reconnecting ? "Reconnecting…" : MODE_TEXT[s.mode] || "Stopped");
-    el.mode.className = "sniper-chip" + (s.paused ? " phr-paused-chip" : s.reconnecting ? " warn" : !stopped ? " running" : "");
+    el.mode.textContent = s.paused ? "Paused" : (s.autoPaused ? "Auto-paused" : (s.reconnecting ? "Reconnecting…" : MODE_TEXT[s.mode] || "Stopped"));
+    el.mode.className = "sniper-chip" + (s.paused ? " phr-paused-chip" : s.autoPaused ? " phr-auto-paused-chip" : s.reconnecting ? " warn" : !stopped ? " running" : "");
     if (session) setRunningUI(true, !!s.paused);
 
     // entry confirmation
@@ -399,8 +401,8 @@
       el.patLabel.textContent = "Recovery winning digits";
       el.patTxt.textContent = "Off";
       setBar(el.patBar, 0, 1, "idle");
-    } else if (s.recPhase === "winning") {
-      el.patLabel.textContent = "Recovery winning digits — " + leg + " (" + winningRange(leg) + ")";
+    } else if (s.recPhase === "winning" || s.recPhase === "auto-winning") {
+      el.patLabel.textContent = (s.recPhase === "auto-winning" ? "Auto-pause shadow winning digits — " : "Recovery winning digits — ") + leg + " (" + winningRange(leg) + ")";
       el.patTxt.textContent = s.patCount + " / " + s.patNeed;
       setBar(el.patBar, s.patCount, s.patNeed, "");
     } else if (s.recPhase) {
@@ -412,10 +414,25 @@
       el.patTxt.textContent = "—";
       setBar(el.patBar, 0, 1, "idle");
     }
-    if (s.recPhase === "confirm") {
-      el.recLabel.textContent = "Recovery confirmation — " + leg + " losing digits " + losingRange(leg);
+    if (s.recPhase === "confirm" || s.recPhase === "auto-confirm") {
+      el.recLabel.textContent = (s.recPhase === "auto-confirm" ? "Auto-pause shadow confirmation — " : "Recovery confirmation — ") + leg + " losing digits " + losingRange(leg);
       el.recTxt.textContent = s.recCount + " / " + s.recNeed;
       setBar(el.recBar, s.recCount, s.recNeed, "");
+    } else if (s.recPhase === "auto-winning") {
+      el.recLabel.textContent = "Auto-pause shadow confirmation";
+      el.recTxt.textContent = "waiting for winning pattern";
+      setBar(el.recBar, 0, 1, "idle");
+    } else if (s.recPhase === "auto-open") {
+      el.recLabel.textContent = "Auto-pause shadow trade";
+      el.recTxt.textContent = s.shadowRemaining + " tick(s) remaining";
+      setBar(el.recBar, Math.max(0, s.shadowDuration - s.shadowRemaining), s.shadowDuration, "ready");
+    } else if (s.recPhase === "auto-immediate") {
+      el.patLabel.textContent = "Auto-pause — waiting for a winning digit";
+      el.patTxt.textContent = "Watching";
+      setBar(el.patBar, 0, 1, "idle");
+      el.recLabel.textContent = "Recovery purchases paused";
+      el.recTxt.textContent = "Auto-paused";
+      setBar(el.recBar, 0, 1, "idle");
     } else if (s.recPhase === "open") {
       el.recLabel.textContent = "Recovery confirmation — " + leg;
       el.recTxt.textContent = "trade open";
