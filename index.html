@@ -385,6 +385,8 @@
                 <input id="eo-stake" type="number" min="0.35" step="0.01" value="0.35" class="trade-input ch5" /></label>
               <label class="fld" title="The stake is multiplied by this after every loss"><span>Multiplier</span>
                 <input id="eo-mult" type="number" min="1" max="3" step="0.1" value="2" class="trade-input ch3" /></label>
+              <label class="fld" title="Automatically pause after this many consecutive recovery losses. Set 0 to disable."><span>Auto-pause after losses</span>
+                <input id="eo-auto-pause" type="number" min="0" max="30" step="1" value="0" class="trade-input ch2" /></label>
               <label class="fld"><span>Take profit</span>
                 <input id="eo-tp" type="number" min="0.01" step="0.01" value="10" class="trade-input ch5" /></label>
               <label class="fld"><span>Stop loss</span>
@@ -403,6 +405,7 @@
             <div class="sniper-actions">
               <button id="eo-run" class="btn-buy btn-buy-green">▶ Run</button>
               <button id="eo-stop" class="btn-buy btn-buy-red" disabled>■ Stop</button>
+              <button id="eo-pause" class="btn-buy btn-buy-yellow" disabled>Ⅱ Pause</button>
             </div>
             <div class="sniper-dash">
               <span id="eo-status" class="sniper-chip">Idle</span>
