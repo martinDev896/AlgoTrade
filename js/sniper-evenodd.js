@@ -23,9 +23,9 @@
     histOU: $("sn-ou-history-card"), histEO: $("sn-eo-history-card"),
     banner: $("eo-banner"), marketLine: $("eo-market-line"), hint: $("eo-hint"),
     mode: $("eo-mode"), duration: $("eo-duration"), nDigits: $("eo-ndigits"), confirm: $("eo-confirm"), maxRec: $("eo-maxrec"),
-    stake: $("eo-stake"), mult: $("eo-mult"), tp: $("eo-tp"), sl: $("eo-sl"), maxTrades: $("eo-maxtrades"),
+    stake: $("eo-stake"), mult: $("eo-mult"), autoPause: $("eo-auto-pause"), tp: $("eo-tp"), sl: $("eo-sl"), maxTrades: $("eo-maxtrades"),
     hardStop: $("eo-hardstop"), fastRead: $("eo-fastread"), cooldown: $("eo-cooldown"), immediate: $("eo-immediate"),
-    run: $("eo-run"), stop: $("eo-stop"),
+    run: $("eo-run"), stop: $("eo-stop"), pause: $("eo-pause"),
     status: $("eo-status"), last: $("eo-last"), trades: $("eo-trades"), wins: $("eo-wins"), losses: $("eo-losses"), next: $("eo-next"), profit: $("eo-profit"),
     log: $("eo-log"),
   };
@@ -120,7 +120,7 @@
     el.status.textContent = text;
     const reconnecting = /^Reconnecting/.test(text);
     el.status.classList.toggle("running", !reconnecting && !/^(Idle|Stopped)/.test(text));
-    el.status.classList.toggle("warn", reconnecting);
+    el.status.classList.toggle("warn", reconnecting || text === "Auto-paused" || text === "Paused");
   }
   const announce = (bot, on) => document.dispatchEvent(new CustomEvent("algotrade:sniper-run-state", { detail: { bot: bot, running: on } }));
 
@@ -157,7 +157,7 @@
     running[e.detail.bot] = !!e.detail.running;
     otherRunning = running.overunder;
     paintBadges();
-    setRunningUI(!!session);
+    setRunningUI(!!session, !!(session && session.isPaused && session.isPaused()));
   });
 
   // ==========================================================
@@ -182,7 +182,7 @@
     const cfg = {
       currency: activeCurrency(), symbol: meta.symbol, pipDecimals: decimalPlacesFor(meta.pipSize),
       mode: el.mode.value, duration: num(el.duration), nDigits: num(el.nDigits), confirmDigits: num(el.confirm), maxRecovery: num(el.maxRec),
-      stake: num(el.stake), mult: num(el.mult), tp: num(el.tp), sl: num(el.sl), maxTrades: num(el.maxTrades),
+      stake: num(el.stake), mult: num(el.mult), autoPauseLosses: num(el.autoPause), tp: num(el.tp), sl: num(el.sl), maxTrades: num(el.maxTrades),
       hardStop: !!el.hardStop.checked, fastRead: !!el.fastRead.checked, cooldown: !!el.cooldown.checked, immediate: !!el.immediate.checked, sharedFeed: !window.DERIV_NO_SHARED_STREAM,
     };
     let err = null;
@@ -192,6 +192,7 @@
     else if (!Number.isInteger(cfg.duration) || cfg.duration < 1 || cfg.duration > 10) err = "Duration must be a whole number of ticks from 1 to 10.";
     else if (!Number.isInteger(cfg.maxRecovery) || cfg.maxRecovery < 0) err = "Max recovery trades must be 0 or more (0 = no recovery).";
     else if (!(cfg.mult >= 1)) err = "Multiplier must be 1 or more.";
+    else if (!Number.isInteger(cfg.autoPauseLosses) || cfg.autoPauseLosses < 0 || cfg.autoPauseLosses > 30) err = "Auto-pause losses must be a whole number from 0 to 30.";
     else if (!(cfg.tp > 0) || !(cfg.sl > 0)) err = "Take profit and stop loss must be above 0.";
     else if (!Number.isInteger(cfg.maxTrades) || cfg.maxTrades < 0) err = "Max trades must be 0 or more (0 = no limit).";
     else if (cfg.hardStop && cfg.stake > cfg.sl) err = "Stake is larger than the stop loss.";
@@ -257,17 +258,19 @@
     },
   };
 
-  function setRunningUI(on) {
+  function setRunningUI(on, paused) {
+    const editing = on && !!paused;
     el.run.disabled = on || otherRunning;
     el.run.title = otherRunning && !on ? "The Over/Under bot is running. Stop it first." : "";
     el.stop.disabled = !on;
-    [el.mode, el.duration, el.nDigits, el.confirm, el.maxRec, el.stake, el.mult, el.tp, el.sl, el.maxTrades, el.hardStop, el.fastRead, el.cooldown, el.immediate]
-      .forEach((x) => { x.disabled = on; });
-    // The shared market dropdown is locked while ANY sniper bot is running.
-    const lock = on || otherRunning;
+    el.pause.disabled = !on;
+    el.pause.textContent = paused ? "▶ Resume" : "Ⅱ Pause";
+    [el.mode, el.duration, el.nDigits, el.confirm, el.maxRec, el.stake, el.mult, el.autoPause, el.tp, el.sl, el.maxTrades, el.hardStop, el.fastRead, el.cooldown, el.immediate]
+      .forEach((x) => { x.disabled = on && !editing; });
+    // The shared market dropdown may be changed while this bot is manually paused.
+    const lock = (on && !editing) || otherRunning;
     const sel = $("sn-market-select");
-    if (sel && on) { sel.disabled = true; sel.title = "Stop the bot to change market"; }
-    else if (sel && !lock) { sel.disabled = false; sel.title = ""; }
+    if (sel) { sel.disabled = lock; sel.title = lock ? "Pause this bot to change market" : ""; }
   }
 
   const WIN_DIGITS = { DIGITEVEN: [0, 2, 4, 6, 8], DIGITODD: [1, 3, 5, 7, 9] };
@@ -294,12 +297,24 @@
       trade: upsertRow,
       bought: (b) => widget({ open: true, winDigits: WIN_DIGITS[b.contract] || [] }),
       settled: () => widget({ open: false }),
-      finished: () => { widget({ open: false }); session = null; announce("evenodd", false); setRunningUI(false); },
+      finished: () => { widget({ open: false }); session = null; announce("evenodd", false); setRunningUI(false, false); },
     });
     announce("evenodd", true);
   });
 
   el.stop.addEventListener("click", () => { if (session) session.stop(); });
+  el.pause.addEventListener("click", () => {
+    if (!session) return;
+    if (!session.isPaused()) {
+      session.pause();
+      setRunningUI(true, true);
+    } else {
+      const cfg = readConfig();
+      if (!cfg) return;
+      session.resume(cfg);
+      setRunningUI(true, false);
+    }
+  });
 
   // Switching accounts rebuilds the session — never leave a bot running across that.
   document.addEventListener("algotrade:account-ready", () => {
