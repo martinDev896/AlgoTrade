@@ -60,8 +60,9 @@ function startSniperEngine(deps, cfg, hooks) {
   // bought straight away, with no waiting for a tick. When it is OFF the bot instead goes back to waiting for its entry
   // pattern (and confirm digits) before EVERY recovery trade, exactly as it does for a pattern trade. The stake is still
   // multiplied after each loss, and the recovery limit / cooldown rules are unchanged.
-  const IMMEDIATE = cfg.immediate !== false;
   let running = true, busy = false, ended = false;
+  let manualPaused = false, autoPaused = false, recoveryLossStreak = 0;
+  let shadowTrade = null;
   let quote = null, offTick = null, offReconnect = null, watchdog = null, lastQuoteStake = null;
   let earlyDisabled = false;
   // Tick timing (used for the speed readout and for the optional fast loss reading)
@@ -521,9 +522,11 @@ function startSniperEngine(deps, cfg, hooks) {
     if (won) {
       const wasLocked = st.recoveryLocked;
       st.wins++; st.stake = cfg.stake; st.recovery = false; st.recCount = 0; st.recoveryLocked = false;
+      recoveryLossStreak = 0;
       return wasLocked ? "Pattern trade won - stake reset and recovery mode is armed again." : null;
     }
     const wasRecovery = st.recovery;
+    if (wasRecovery) recoveryLossStreak++; else recoveryLossStreak = 0;
     st.stake = round2(st.stake * cfg.mult); // martingale: only a win resets it
     if (wasRecovery) {
       st.recCount++;
@@ -646,7 +649,13 @@ function startSniperEngine(deps, cfg, hooks) {
           learnFromFinal(rec, !won);
         }
 
+        const wasRecoveryTrade = stage === "Recovery";
         const note = applyOutcome(won, profit);
+        if (!won && wasRecoveryTrade && cfg.autoPauseAfter > 0 && recoveryLossStreak >= cfg.autoPauseAfter) {
+          autoPaused = true; shadowTrade = null; disarm();
+          status("Auto-paused");
+          log("Auto-paused after " + recoveryLossStreak + " consecutive recovery losses.");
+        }
         let hit = limitHit();
         if (!hit && wouldBreachStop()) {
           hit = "Next stake " + st.stake.toFixed(2) + " could take the loss past the stop loss (" + cfg.sl + "). Stopped.";
@@ -654,7 +663,7 @@ function startSniperEngine(deps, cfg, hooks) {
         if (hit) running = false;
 
         // Start the next buy BEFORE any screen/log work, so nothing delays it.
-        if (running && st.recovery && IMMEDIATE) {
+        if (running && !manualPaused && !autoPaused && st.recovery && (cfg.immediate !== false)) {
           nextBuy = { promise: buyContract(st.stake), sentAt: now() };
           lossSeenAt = seenAt;
           lossExitTickAt = exitTickAt;
@@ -668,15 +677,15 @@ function startSniperEngine(deps, cfg, hooks) {
             " | total " + st.profit.toFixed(2) + " | next stake " + st.stake.toFixed(2));
         if (note) log(note);
         if (hit) log(hit);
-        else if (!nextBuy) ensureQuote(st.stake); // keep a live quote ready for whatever comes next
+        else if (!nextBuy && !manualPaused && !autoPaused) ensureQuote(st.stake); // keep a live quote ready only while active
         // Recovery loop: the next buy is already on its way — track it, no waiting for a tick.
-      } while (nextBuy || (running && st.recovery && IMMEDIATE));
+      } while (nextBuy || (running && !manualPaused && !autoPaused && st.recovery && (cfg.immediate !== false)));
     } catch (e) {
       if (!(e && e.stopAbort)) log("Error: " + ((e && e.message) || "unknown") + " - bot stopped.");
       running = false;
     }
     busy = false;
-    if (running) status("Waiting for pattern"); else end();
+    if (running) status(manualPaused ? "Paused" : autoPaused ? "Auto-paused" : "Waiting for pattern"); else end();
   }
 
   // After a reconnect: ticks were missed (a pattern must be built from fresh digits), the learned
@@ -699,7 +708,7 @@ function startSniperEngine(deps, cfg, hooks) {
   openFeed();
 
   offTick = deps.onTick(function (t) {
-    if (ended || t.symbol !== cfg.symbol) return;
+    if (ended || t.symbol !== cfg.symbol || manualPaused) return;
     const arrivedAt = now();
     const digit = Number(Number(t.quote).toFixed(cfg.pipDecimals).slice(-1));
     if (lastTickAt !== null) {
@@ -718,8 +727,46 @@ function startSniperEngine(deps, cfg, hooks) {
     if (st.window.length > cfg.nDigits) st.window.shift();
     if (hooks.tickDigit) hooks.tickDigit(digit);
     if (running && !busy) {
-      const go = cfg.confirmDigits > 0 ? confirmedEntry(digit) : patternMet();
-      if (go) cycle(arrivedAt);
+      if (autoPaused) {
+        if (cfg.immediate !== false) {
+          // Immediate mode: the first digit on the contract's winning side ends auto-pause;
+          // the recovery buy is initiated on this exact confirming tick.
+          if (!digitLoses(digit)) {
+            autoPaused = false; recoveryLossStreak = 0; st.recovery = true; disarm();
+            status("Recovery resuming");
+            cycle(arrivedAt);
+          }
+        } else {
+          // Non-immediate mode: run a no-stake shadow contract whenever the entry
+          // pattern + confirmation is satisfied. A shadow win ends auto-pause;
+          // a shadow loss starts another observation cycle.
+          if (shadowTrade) {
+            shadowTrade.seen++;
+            if (shadowTrade.seen >= shadowTrade.duration) {
+              const shadowWon = !digitLoses(digit);
+              shadowTrade = null;
+              st.window.length = 0; disarm();
+              if (shadowWon) {
+                autoPaused = false; recoveryLossStreak = 0; st.recovery = true;
+                status("Waiting for pattern");
+                log("Shadow recovery won. Auto-pause ended; waiting for a fresh recovery pattern.");
+              } else {
+                status("Auto-paused");
+                log("Shadow recovery lost. Auto-pause continues.");
+              }
+            }
+          } else {
+            const goShadow = cfg.confirmDigits > 0 ? confirmedEntry(digit) : patternMet();
+            if (goShadow) {
+              shadowTrade = { seen: 0, duration: cfg.duration };
+              status("Auto-paused");
+            }
+          }
+        }
+      } else if (!autoPaused) {
+        const go = cfg.confirmDigits > 0 ? confirmedEntry(digit) : patternMet();
+        if (go) cycle(arrivedAt);
+      }
     }
   });
 
@@ -727,10 +774,39 @@ function startSniperEngine(deps, cfg, hooks) {
   status("Waiting for pattern");
   stats({ trades: 0, wins: 0, profit: 0, stake: st.stake });
   log("Started: waiting for " + cfg.nDigits + " digits " + (cfg.compare === "GTE" ? ">=" : "<=") + " " + cfg.threshold +
-      ", then " + cfg.contract + " " + cfg.prediction + "." + (IMMEDIATE ? "" : " Immediate recovery is OFF: every recovery trade waits for the entry pattern too."));
+      ", then " + cfg.contract + " " + cfg.prediction + "." + ((cfg.immediate !== false) ? "" : " Immediate recovery is OFF: recovery trades wait for the entry pattern."));
 
   return {
     done: done,
+    pause: function () {
+      if (!running || manualPaused) return;
+      manualPaused = true;
+      closeQuote(quote); quote = null;
+      status("Paused");
+    },
+    resume: function () {
+      if (!running || !manualPaused) return;
+      manualPaused = false;
+      status(autoPaused ? "Auto-paused" : "Waiting for pattern");
+      if (!autoPaused) ensureQuote(st.stake);
+      if (!busy && !autoPaused && st.recovery && cfg.immediate !== false) cycle(null);
+    },
+    isPaused: function () { return manualPaused; },
+    updateConfig: function (next) {
+      if (!manualPaused || !next) return;
+      const oldSymbol = cfg.symbol;
+      Object.assign(cfg, next);
+      if (oldSymbol !== cfg.symbol) this.resetForMarket(next);
+    },
+    resetForMarket: function (next) {
+      if (!manualPaused || !next) return;
+      Object.assign(cfg, next);
+      st.window.length = 0; disarm(); shadowTrade = null; autoPaused = false; recoveryLossStreak = 0;
+      st.stake = cfg.stake; st.recovery = false; st.recCount = 0; st.recoveryLocked = false;
+      closeQuote(quote); quote = null;
+      status("Paused");
+      if (hooks.marketReset) hooks.marketReset(cfg.symbol);
+    },
     stop: function () {
       if (!running) return;
       running = false;
