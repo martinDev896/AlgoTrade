@@ -28,7 +28,7 @@
     contract: $("sn-contract"), prediction: $("sn-prediction"), duration: $("sn-duration"),
     nDigits: $("sn-ndigits"), confirm: $("sn-confirm"), compare: $("sn-compare"), threshold: $("sn-threshold"),
     maxRec: $("sn-maxrec"), stake: $("sn-stake"), mult: $("sn-mult"), tp: $("sn-tp"), sl: $("sn-sl"), hardStop: $("sn-hardstop"), fastRead: $("sn-fastread"), cooldown: $("sn-cooldown"), immediate: $("sn-immediate"),
-    run: $("sn-run"), stop: $("sn-stop"),
+    run: $("sn-run"), stop: $("sn-stop"), pause: $("sn-pause"), autoPause: $("sn-auto-pause"),
     status: $("sn-status"), last: $("sn-last"), trades: $("sn-trades"), wins: $("sn-wins"), losses: $("sn-losses"), next: $("sn-next"), profit: $("sn-profit"),
     log: $("sn-log"),
     digitsRow: $("sn-digits-row"), digitsLabel: $("sn-digits-label"), digitsNote: $("sn-digits-note"),
@@ -143,8 +143,9 @@
   function setStatus(text) {
     el.status.textContent = text;
     const reconnecting = /^Reconnecting/.test(text);
-    el.status.classList.toggle("running", !reconnecting && !/^(Idle|Stopped)/.test(text));
+    el.status.classList.toggle("running", !reconnecting && !/^(Idle|Stopped|Paused|Auto-paused)/.test(text));
     el.status.classList.toggle("warn", reconnecting);
+    el.status.classList.toggle("auto-paused", /^Auto-paused/.test(text));
   }
 
   // ==========================================================
@@ -318,9 +319,13 @@
 
   el.marketSelect.addEventListener("change", () => {
     const symbol = el.marketSelect.value;
-    if (!symbol || session) return;
+    if (!symbol || (session && !(session.isPaused && session.isPaused()))) return;
     const meta = symbolMeta(symbol);
     if (typeof selectSymbol === "function") selectSymbol(symbol, meta ? meta.displayName : symbol);
+    if (session && session.isPaused && session.isPaused()) {
+      const cfg = readConfig();
+      if (cfg) session.resetForMarket(cfg);
+    }
   });
 
   document.addEventListener("algotrade:symbol-selected", () => {
@@ -356,6 +361,7 @@
       fastRead: !!el.fastRead.checked,
       cooldown: !!el.cooldown.checked,
       immediate: !!el.immediate.checked,
+      autoPauseAfter: Number(el.autoPause.value),
       sharedFeed: !window.DERIV_NO_SHARED_STREAM,
     };
     const over = cfg.contract === "DIGITOVER";
@@ -369,6 +375,7 @@
     else if (!Number.isInteger(cfg.confirmDigits) || cfg.confirmDigits < 0 || cfg.confirmDigits > 10) err = "Confirm digits must be a whole number from 0 to 10 (0 = off).";
     else if (!Number.isInteger(cfg.duration) || cfg.duration < 1) err = "Duration must be at least 1 tick.";
     else if (!Number.isInteger(cfg.maxRecovery) || cfg.maxRecovery < 1) err = "Max recovery trades must be at least 1.";
+    else if (!Number.isInteger(cfg.autoPauseAfter) || cfg.autoPauseAfter < 0 || cfg.autoPauseAfter > 30) err = "Auto-pause threshold must be a whole number from 0 to 30.";
     else if (!(cfg.mult >= 1)) err = "Multiplier must be 1 or more.";
     else if (!(cfg.tp > 0) || !(cfg.sl > 0)) err = "Take profit and stop loss must be above 0.";
     else if (cfg.hardStop && cfg.stake > cfg.sl) err = "Stake is larger than the stop loss.";
@@ -454,11 +461,14 @@
     el.run.disabled = on || otherRunning;
     el.run.title = otherRunning && !on ? "The Even/Odd bot is running. Stop it first." : "";
     el.stop.disabled = !on;
-    const lock = on || otherRunning;
+    el.pause.disabled = !on;
+    const paused = !!(session && session.isPaused && session.isPaused());
+    el.pause.textContent = paused ? "▶ Resume" : "Ⅱ Pause";
+    const lock = otherRunning || (on && !paused);
     el.marketSelect.disabled = lock;
-    el.marketSelect.title = lock ? "Stop the running bot to change market" : "";
+    el.marketSelect.title = lock ? "Pause the bot before changing market" : "";
     [el.contract, el.prediction, el.duration, el.nDigits, el.confirm, el.compare, el.threshold,
-     el.maxRec, el.stake, el.mult, el.tp, el.sl, el.hardStop, el.fastRead, el.cooldown, el.immediate].forEach((x) => { x.disabled = on; });
+     el.maxRec, el.stake, el.mult, el.tp, el.sl, el.hardStop, el.fastRead, el.cooldown, el.immediate, el.autoPause].forEach((x) => { x.disabled = on && !paused; });
   }
 
   function winSetFor(contract, prediction) {
@@ -497,6 +507,19 @@
   });
 
   el.stop.addEventListener("click", () => { if (session) session.stop(); });
+  el.pause.addEventListener("click", () => {
+    if (!session) return;
+    if (session.isPaused && session.isPaused()) {
+      const cfg = readConfig();
+      if (!cfg) return;
+      session.updateConfig(cfg);
+      session.resume();
+      setRunningUI(true);
+    } else {
+      session.pause();
+      setRunningUI(true);
+    }
+  });
 
   // Switching accounts rebuilds the session — never leave a bot running across that.
   document.addEventListener("algotrade:account-ready", () => {
