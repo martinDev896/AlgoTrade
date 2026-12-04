@@ -65,9 +65,15 @@ function startEvenOddEngine(deps, cfg, hooks) {
   // bought straight away, with no waiting for a tick. When it is OFF the bot instead goes back to waiting for its entry
   // pattern (and confirm digits) before EVERY recovery trade, exactly as it does for a pattern trade (so the pattern, not the lost contract, decides what is bought). The stake is still
   // multiplied after each loss, and the recovery limit / cooldown rules are unchanged.
-  const IMMEDIATE = cfg.immediate !== false;
   let running = true, busy = false, ended = false;
+  let manuallyPaused = false, autoPaused = false;
+  let consecutiveRecoveryLosses = 0;
+  let shadowTrade = null;
+  let resumeTickAt = null;
+  let marketResetPending = false;
   let offTick = null, offReconnect = null, watchdog = null, lastSpecs = null;
+  const immediateRecovery = () => cfg.immediate !== false;
+  const autoPauseThreshold = () => Math.max(0, Number(cfg.autoPauseLosses) || 0);
   let earlyDisabled = false;
   // Tick timing (used for the speed readout and for the optional fast loss reading)
   let lastTickAt = null, tickInterval = null;   // tickInterval: running average gap between ticks (ms)
@@ -548,9 +554,12 @@ function startEvenOddEngine(deps, cfg, hooks) {
     if (won) {
       const wasLocked = st.recoveryLocked;
       st.wins++; st.stake = cfg.stake; st.recovery = false; st.recCount = 0; st.recoveryLocked = false;
+      consecutiveRecoveryLosses = 0;
       return wasLocked ? "Pattern trade won - stake reset and recovery mode is armed again." : null;
     }
     const wasRecovery = st.recovery;
+    if (wasRecovery) consecutiveRecoveryLosses++;
+    else consecutiveRecoveryLosses = 0;
     st.stake = round2(st.stake * cfg.mult); // martingale: only a win resets it
     if (wasRecovery) {
       st.recCount++;
@@ -678,7 +687,17 @@ function startEvenOddEngine(deps, cfg, hooks) {
           learnFromFinal(rec, !won);
         }
 
+        const wasRecoveryTrade = st.recovery;
         const note = applyOutcome(won, profit);
+        const resetAfterCurrent = marketResetPending;
+        if (resetAfterCurrent) {
+          marketResetPending = false;
+          autoPaused = false; shadowTrade = null; consecutiveRecoveryLosses = 0;
+          st.window.length = 0; disarm(); st.contract = null;
+          st.recovery = false; st.recCount = 0; st.recoveryLocked = false;
+          st.stake = cfg.stake; resumeTickAt = null;
+          fast.enabled = false; fast.streak = 0; fast.need = 10;
+        }
         let hit = limitHit();
         if (!hit && cfg.maxTrades > 0 && st.trades >= cfg.maxTrades) hit = "Max trades (" + cfg.maxTrades + ") reached. Stopped.";
         if (!hit && wouldBreachStop()) {
@@ -686,8 +705,23 @@ function startEvenOddEngine(deps, cfg, hooks) {
         }
         if (hit) running = false;
 
+        // Automatic pause is triggered only by consecutive losses on recovery contracts.
+        if (!hit && !resetAfterCurrent && wasRecoveryTrade && autoPauseThreshold() > 0 &&
+            consecutiveRecoveryLosses >= autoPauseThreshold()) {
+          autoPaused = true;
+          // The automatic pause interrupts the recovery sequence; recovery resumes
+          // after its confirmation/shadow conditions rather than becoming pattern-only.
+          st.recovery = true;
+          st.recoveryLocked = false;
+          shadowTrade = null;
+          st.window.length = 0;
+          disarm();
+          status("Auto-paused");
+          log("Auto-paused after " + consecutiveRecoveryLosses + " consecutive recovery losses.");
+        }
+
         // Start the next buy BEFORE any screen/log work, so nothing delays it.
-        if (running && st.recovery && IMMEDIATE) {
+        if (running && !resetAfterCurrent && !manuallyPaused && !autoPaused && st.recovery && immediateRecovery()) {
           nextBuy = { promise: buyContract(st.contract, st.stake), sentAt: now() };
           lossSeenAt = seenAt;
           lossExitTickAt = exitTickAt;
@@ -703,13 +737,21 @@ function startEvenOddEngine(deps, cfg, hooks) {
         if (hit) log(hit);
         else if (!nextBuy) setQuotes(patternQuotes(st.stake)); // keep live quotes ready for the next pattern
         // Recovery loop: the next buy is already on its way — track it, no waiting for a tick.
-      } while (nextBuy || (running && st.recovery && IMMEDIATE));
+      } while (nextBuy || (running && !manuallyPaused && !autoPaused && st.recovery && immediateRecovery()));
     } catch (e) {
       if (!(e && e.stopAbort)) log("Error: " + ((e && e.message) || "unknown") + " - bot stopped.");
       running = false;
     }
     busy = false;
-    if (running) status("Waiting for pattern"); else end();
+    if (running) {
+      if (manuallyPaused) status("Paused");
+      else if (autoPaused) status("Auto-paused");
+      else status("Waiting for pattern");
+      if (resumeTickAt !== null && !manuallyPaused && !autoPaused) {
+        const at = resumeTickAt; resumeTickAt = null;
+        if (st.recovery) cycle(at);
+      }
+    } else end();
   }
 
   // After a reconnect: ticks were missed (a pattern must be built from fresh digits), the learned
@@ -732,7 +774,7 @@ function startEvenOddEngine(deps, cfg, hooks) {
   openFeed();
 
   offTick = deps.onTick(function (t) {
-    if (ended || t.symbol !== cfg.symbol) return;
+    if (ended || t.symbol !== cfg.symbol || manuallyPaused) return;
     const arrivedAt = now();
     const digit = Number(Number(t.quote).toFixed(cfg.pipDecimals).slice(-1));
     if (lastTickAt !== null) {
@@ -747,9 +789,49 @@ function startEvenOddEngine(deps, cfg, hooks) {
         current.watch.triggerEarly();
       }
     }
+    if (autoPaused && immediateRecovery()) {
+      if (st.contract && !digitLoses(digit, st.contract)) {
+        autoPaused = false;
+        consecutiveRecoveryLosses = 0;
+        status("Recovery resumed");
+        log("Auto-pause ended: a winning digit confirmed. Recovery resumes on this tick.");
+        if (busy) resumeTickAt = arrivedAt;
+        else if (running) cycle(arrivedAt);
+      } else status("Auto-paused");
+      return;
+    }
     st.window.push(digit);
     if (st.window.length > cfg.nDigits) st.window.shift();
     if (hooks.tickDigit) hooks.tickDigit(digit);
+    if (autoPaused && !immediateRecovery()) {
+      if (shadowTrade) {
+        shadowTrade.remaining--;
+        if (shadowTrade.remaining <= 0) {
+          const lost = digitLoses(digit, shadowTrade.contract);
+          shadowTrade = null;
+          st.window.length = 0;
+          disarm();
+          if (!lost) {
+            autoPaused = false;
+            consecutiveRecoveryLosses = 0;
+            status("Waiting for pattern");
+            log("Shadow recovery trade won. Auto-pause ended; waiting for a fresh entry pattern.");
+          } else {
+            status("Auto-paused");
+            log("Shadow recovery trade lost. Auto-pause continues.");
+          }
+        }
+        return;
+      }
+      const shadowContract = cfg.confirmDigits > 0 ? confirmedEntry(digit) : patternContract();
+      if (shadowContract) {
+        shadowTrade = { contract: shadowContract, remaining: cfg.duration };
+        status("Auto-paused");
+        log("Shadow recovery trade started (" + (shadowContract === "DIGITEVEN" ? "EVEN" : "ODD") + ", " + cfg.duration + " ticks).");
+      }
+      return;
+    }
+    if (autoPaused) return;
     if (running && !busy) {
       const c = cfg.confirmDigits > 0 ? confirmedEntry(digit) : patternContract();
       if (c) { st.contract = c; cycle(arrivedAt); }
@@ -760,10 +842,43 @@ function startEvenOddEngine(deps, cfg, hooks) {
   status("Waiting for pattern");
   stats({ trades: 0, wins: 0, profit: 0, stake: st.stake });
   log("Started: " + (cfg.mode === "odd" ? "" : "after " + cfg.nDigits + " odd digits in a row -> EVEN") +
-      (cfg.mode === "both" ? "; " : "") + (cfg.mode === "even" ? "" : "after " + cfg.nDigits + " even digits in a row -> ODD") + "." + (IMMEDIATE ? "" : " Immediate recovery is OFF: every recovery trade waits for the entry pattern too."));
+      (cfg.mode === "both" ? "; " : "") + (cfg.mode === "even" ? "" : "after " + cfg.nDigits + " even digits in a row -> ODD") + "." + (immediateRecovery() ? "" : " Immediate recovery is OFF: every recovery trade waits for the entry pattern too."));
 
   return {
     done: done,
+    isPaused: function () { return manuallyPaused; },
+    pause: function () {
+      if (!running || manuallyPaused) return;
+      manuallyPaused = true;
+      status("Paused");
+      log("Bot paused. Strategy ticks and automatic-pause monitoring are frozen.");
+    },
+    resume: function (nextCfg) {
+      if (!running || !manuallyPaused) return;
+      const oldSymbol = cfg.symbol;
+      if (nextCfg) Object.keys(nextCfg).forEach((k) => { cfg[k] = nextCfg[k]; });
+      const changedMarket = oldSymbol !== cfg.symbol;
+      manuallyPaused = false;
+      if (changedMarket) {
+        autoPaused = false; shadowTrade = null; consecutiveRecoveryLosses = 0;
+        current = null; resumeTickAt = null;
+        if (busy) {
+          marketResetPending = true; // let an already-purchased contract settle, then reset its strategy state
+        } else {
+          st.window.length = 0; disarm(); st.contract = null;
+          st.recovery = false; st.recCount = 0; st.recoveryLocked = false;
+          st.stake = cfg.stake;
+          fast.enabled = false; fast.streak = 0; fast.need = 10;
+        }
+        quotes.clear(); setQuotes(patternQuotes(busy ? st.stake : cfg.stake));
+        log("Market changed while paused. Automatic monitoring cancelled; any open contract will settle before the bot returns to initial entry conditions.");
+      } else {
+        // Keep pattern confirmation and shadow-trade progress intact across manual pause/resume.
+        quotes.clear(); setQuotes(patternQuotes(st.stake));
+      }
+      status(autoPaused ? "Auto-paused" : "Waiting for pattern");
+      log("Bot resumed with the updated settings.");
+    },
     stop: function () {
       if (!running) return;
       running = false;
