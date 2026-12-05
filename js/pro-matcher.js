@@ -198,8 +198,9 @@
       log, status: setStatus, stats: renderStats, trade: addTrade,
       tick: d => { /* the shared digit widget owns visual tick history */ },
       pattern: (n, total) => { el.patternProgress.textContent = n + ' / ' + total; },
-      speed: ms => { el.speed.textContent = ms + ' ms'; },
-      recoveryLatency: ms => { el.speed.textContent = ms + ' ms'; }
+      speed: ms => { el.speed.textContent = 'buy ' + ms + ' ms'; },
+      recoveryDispatch: info => { if (info && Number.isFinite(info.detectedToDispatchMs)) el.speed.textContent = 'sent ' + info.detectedToDispatchMs + ' ms'; },
+      recoveryLatency: ms => { el.speed.textContent = 'confirmed ' + ms + ' ms'; }
     });
     controls(true);
     session.done.finally(() => { session = null; controls(false); setStatus('Stopped'); });
