@@ -69,7 +69,10 @@ function startProMatcherEngine(deps, cfg, hooks) {
     if (!running || buying || current) return false;
     if (manualPaused) { if (recovery && cfg.immediate) pendingImmediate = true; return false; }
     const stop = shouldStopBeforeBuy(stake); if (stop) { end(stop); return false; }
-    buying = true; status(recovery ? 'Recovery purchase' : 'Purchasing');
+    buying = true;
+    // Keep the critical recovery path free of synchronous dashboard work.
+    if (recovery && cause === 'early-loss') setTimeout(() => { if (buying && running) status('Recovery purchase'); }, 0);
+    else status(recovery ? 'Recovery purchase' : 'Purchasing');
     const startAt = now();
     const buyStartSeq = tickSequence;
     try {
@@ -107,7 +110,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
           if (notReady && previousTrade && previousTrade.finalPromise) {
             // Wait for the previous contract's final update, not for another market tick.
             await Promise.race([previousTrade.finalPromise, pause(1200)]);
-            await pause(35); // brief server-side close propagation after the final update
+            // Retry immediately after Deriv confirms the previous contract is settled.
           } else if (rateLimited) {
             await pause(500);
             forceFreshProposal = true;
@@ -151,19 +154,33 @@ function startProMatcherEngine(deps, cfg, hooks) {
     trade.earlyRead = true; trade.earlyWon = won; trade.earlyDigit = d;
     if (won) return;
     trade.earlyLoss = true; pendingLossAt = now();
-    st.stake = round2(trade.stake * cfg.mult); st.recovery += 1; st.pattern = 0; pushStats();
+    st.stake = round2(trade.stake * cfg.mult); st.recovery += 1; st.pattern = 0;
     const maxReached = cfg.maxRecovery > 0 && st.recovery > cfg.maxRecovery;
     const nextStop = shouldStopBeforeBuy(st.stake);
-    if (cfg.immediate && !maxReached && !nextStop) {
+
+    // Launch the recovery request immediately from the exit-tick callback. Do this
+    // before dashboard updates, logging, or other non-critical work. The next-stake
+    // proposal is already being streamed while the current contract is open.
+    let recoveryTask = null;
+    if (cfg.immediate && !maxReached && !nextStop && running && !manualPaused) {
+      if (current && current.id === trade.id) current = null;
+      pendingImmediate = false;
+      recoveryTask = buy(st.stake, st.recovery, 'early-loss', trade).catch(e => {
+        pendingImmediate = true;
+        log('Immediate recovery error: ' + e.message);
+        if (running) status('Recovery error');
+      });
+    } else if (cfg.immediate && !maxReached && !nextStop) {
       pendingImmediate = true;
-      if (running && !manualPaused) {
-        log('Losing exit digit ' + d + ' identified by ' + source + '. Sending immediate recovery purchase.');
-        if (current && current.id === trade.id) current = null;
-        pendingImmediate = false;
-        buy(st.stake, st.recovery, 'early-loss', trade).catch(e => { pendingImmediate = true; log('Immediate recovery error: ' + e.message); if (running) status('Recovery error'); });
-      }
     } else if (maxReached) {
-      st.recovery = 0; st.pattern = 0; status('Waiting for pattern');
+      st.recovery = 0; st.pattern = 0;
+    }
+
+    // Non-critical UI work happens only after the recovery request has been started.
+    pushStats();
+    if (recoveryTask) log('Losing exit digit ' + d + ' identified by ' + source + '. Immediate recovery request dispatched.');
+    else if (maxReached) {
+      status('Waiting for pattern');
       log('Maximum recovery steps reached; waiting for a fresh entry pattern with martingale stake retained.');
     } else if (nextStop) end(nextStop);
   }
