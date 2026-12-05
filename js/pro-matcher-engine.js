@@ -10,9 +10,10 @@ function startProMatcherEngine(deps, cfg, hooks) {
   const round2 = n => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
   const pause = ms => new Promise(r => setTimeout(r, ms));
   const st = { stake: cfg.stake, recovery: 0, profit: 0, trades: 0, wins: 0, losses: 0, pattern: 0 };
-  let running = true, manualPaused = false, ended = false, buying = false, current = null, quote = null, pendingImmediate = false;
+  let running = true, manualPaused = false, ended = false, buying = false, current = null, quotePool = null, pendingImmediate = false, recoveryBarrier = null;
   let offTick = null, offReconnect = null, watchdog = null, pendingLossAt = null;
   const tickBuffer = []; let tickSequence = 0; let fastReadDisabled = false;
+  const momentumTicks = []; let momentumBarrier = Number(cfg.prediction);
   // Learn the exact exit-tick offset from Deriv's authoritative entry_spot_time /
   // exit_spot_time fields. Never guess the exit tick from the time the BUY request began.
   const fast = { enabled: false, k: null, streak: 0, need: 3 };
@@ -24,19 +25,51 @@ function startProMatcherEngine(deps, cfg, hooks) {
   async function waitForConnection() { const started = Date.now(); while (!isOpen()) { if (!running || Date.now() - started > 180000) throw new Error('Deriv connection is unavailable.'); await pause(200); } }
   const qKey = stake => round2(stake).toFixed(2);
   const contractType = () => cfg.contract;
-  const proposalReq = stake => ({ proposal: 1, amount: round2(stake), basis: 'stake', contract_type: contractType(), currency: cfg.currency, underlying_symbol: cfg.symbol, duration: cfg.duration, duration_unit: 't', barrier: String(cfg.prediction) });
-  function closeQuote() { if (quote && quote.unsub) { try { quote.unsub(); } catch (_) {} } quote = null; }
+  const proposalReq = (stake, barrier) => ({ proposal: 1, amount: round2(stake), basis: 'stake', contract_type: contractType(), currency: cfg.currency, underlying_symbol: cfg.symbol, duration: cfg.duration, duration_unit: 't', barrier: String(barrier) });
+  function closeQuote() {
+    if (quotePool) quotePool.forEach(q => { if (q.unsub) { try { q.unsub(); } catch (_) {} } });
+    quotePool = null;
+  }
   function openQuote(stake) {
     closeQuote();
-    const q = { stake: round2(stake), proposal: null, updatedAt: 0, error: null, unsub: null };
-    try { q.unsub = deps.subscribe(proposalReq(q.stake), data => { if (data.error) { q.error = data.error.message; q.proposal = null; } else if (data.proposal) { q.proposal = data.proposal; q.updatedAt = now(); q.error = null; } }); }
-    catch (e) { q.error = e.message; }
-    quote = q;
-    return q;
+    const pool = new Map();
+    for (let barrier = 0; barrier <= 9; barrier++) {
+      const q = { stake: round2(stake), barrier, proposal: null, updatedAt: 0, error: null, unsub: null };
+      try { q.unsub = deps.subscribe(proposalReq(q.stake, barrier), data => { if (data.error) { q.error = data.error.message; q.proposal = null; } else if (data.proposal) { q.proposal = data.proposal; q.updatedAt = now(); q.error = null; } }); }
+      catch (e) { q.error = e.message; }
+      pool.set(barrier, q);
+    }
+    quotePool = pool;
+    return pool;
   }
-  function ensureQuote(stake) { if (!quote || qKey(quote.stake) !== qKey(stake)) openQuote(stake); }
+  function ensureQuote(stake) {
+    const first = quotePool && quotePool.get(0);
+    if (!first || qKey(first.stake) !== qKey(stake)) openQuote(stake);
+  }
+  function momentumLeader() {
+    if (momentumTicks.length < 25) return momentumBarrier;
+    const older = momentumTicks.slice(0, 12), recent = momentumTicks.slice(12);
+    const oldCounts = new Array(10).fill(0), recentCounts = new Array(10).fill(0);
+    older.forEach(d => oldCounts[d]++); recent.forEach(d => recentCounts[d]++);
+    let bestScore = -Infinity, bestRecent = -1, selected = momentumBarrier;
+    for (let d = 0; d <= 9; d++) {
+      const score = recentCounts[d] / recent.length - oldCounts[d] / older.length;
+      if (score > bestScore ||
+          (score === bestScore && recentCounts[d] > bestRecent) ||
+          (score === bestScore && recentCounts[d] === bestRecent && d === momentumBarrier)) {
+        bestScore = score; bestRecent = recentCounts[d]; selected = d;
+      }
+    }
+    return selected;
+  }
+  function addMomentumTick(d) {
+    if (!Number.isInteger(d) || d < 0 || d > 9) return;
+    momentumTicks.push(d);
+    if (momentumTicks.length > 25) momentumTicks.shift();
+    momentumBarrier = momentumLeader();
+  }
   function pushStats() { stats({ profit: st.profit, trades: st.trades, wins: st.wins, losses: st.losses, stake: st.stake, recovery: st.recovery, pattern: st.pattern }); }
-  function makeRow(id, stake, recovery) { const r = { id, stake, recovery, contract: cfg.contract, prediction: cfg.prediction, status: 'open', profit: null, confirmed: false }; rows.set(id, r); tradeHook({ ...r }); return r; }
+  function makeRow(id, stake, recovery, prediction) { const r = { id, stake, recovery, contract: cfg.contract, prediction, status: 'open', profit: null, confirmed: false }; rows.set(id, r); tradeHook({ ...r }); return r; }
   function updateRow(r, won, profit, confirmed) { r.status = won ? 'won' : 'lost'; r.profit = round2(profit); r.confirmed = !!confirmed; tradeHook({ ...r }); }
   function digitFromQuote(q, placesOverride) { const places = Math.max(0, Number(placesOverride === undefined ? cfg.pipDecimals : placesOverride) || 0); return Number(Number(q).toFixed(places).slice(-1)); }
   function digitFromSpot(q, placesOverride) { if (q === undefined || q === null || q === '') return null; return digitFromQuote(q, placesOverride); }
@@ -51,11 +84,11 @@ function startProMatcherEngine(deps, cfg, hooks) {
     if (cfg.hardStop && st.profit - stake < -cfg.sl) return 'Next stake could exceed the stop loss.';
     return null;
   }
-  async function getProposal(stake, forceFresh) {
-    const q = quote;
+  async function getProposal(stake, barrier, forceFresh) {
+    const q = quotePool && quotePool.get(Number(barrier));
     if (!forceFresh && q && qKey(q.stake) === qKey(stake) && q.proposal) return q.proposal;
     let lastError;
-    for (let i=0;i<5;i++) { try { await waitForConnection(); const res = await deps.send(proposalReq(stake)); if (!res.proposal) throw new Error(res.error?.message || 'No proposal returned by Deriv.'); return res.proposal; } catch(e) { lastError=e; if (!(e && (e.notSent || e.connectionLost || /rate limit/i.test(e.message||''))) || i===4) throw e; await pause(e.notSent||e.connectionLost?150:500); } }
+    for (let i=0;i<5;i++) { try { await waitForConnection(); const res = await deps.send(proposalReq(stake, barrier)); if (!res.proposal) throw new Error(res.error?.message || 'No proposal returned by Deriv.'); return res.proposal; } catch(e) { lastError=e; if (!(e && (e.notSent || e.connectionLost || /rate limit/i.test(e.message||''))) || i===4) throw e; await pause(e.notSent||e.connectionLost?150:500); } }
     throw lastError || new Error('Could not obtain a proposal.');
   }
   async function findPurchasedContract(stake, contract, sentEpoch) {
@@ -78,6 +111,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
     if (recovery && cause === 'early-loss') setTimeout(() => { if (buying && running) status('Recovery purchase'); }, 0);
     else status(recovery ? 'Recovery purchase' : 'Purchasing');
     const startAt = now();
+    const tradeBarrier = recovery ? momentumBarrier : Number(cfg.prediction);
     try {
       let result = null, lastBuyError = null;
       const sentEpoch = Math.floor(Date.now()/1000);
@@ -85,7 +119,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
       for (let attempt = 0; attempt < 5; attempt++) {
         if (!running) return false;
         if (manualPaused) { if (recovery && cfg.immediate) pendingImmediate = true; return false; }
-        const proposal = await getProposal(stake, forceFreshProposal);
+        const proposal = await getProposal(stake, tradeBarrier, forceFreshProposal);
         forceFreshProposal = false;
         if (!running) return false;
         if (manualPaused) { if (recovery && cfg.immediate) pendingImmediate = true; return false; }
@@ -109,7 +143,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
           const rateLimited = /rate limit/i.test(msg);
           const safeRetry = !!(e && (e.notSent || e.connectionLost || e.timeout)) || notReady || quoteProblem || rateLimited;
           if (!safeRetry || attempt === 4) throw e;
-          if (quoteProblem) { closeQuote(); openQuote(stake); forceFreshProposal = true; }
+          if (quoteProblem) { openQuote(stake); forceFreshProposal = true; }
           // If Deriv has not yet closed the previous contract, wait for its settlement event
           // rather than waiting for another market tick. The cached proposal remains preferred.
           if (notReady && previousTrade && previousTrade.finalPromise) {
@@ -129,11 +163,11 @@ function startProMatcherEngine(deps, cfg, hooks) {
       if (!result || !result.buy || !result.buy.contract_id) throw lastBuyError || new Error('Deriv did not confirm the purchase.');
       const id = result.buy.contract_id;
       trackedContracts.add(String(id));
-      const row = makeRow(id, stake, recovery);
+      const row = makeRow(id, stake, recovery, tradeBarrier);
       const startEpoch = Number(result.buy.start_time || result.buy.purchase_time || Math.floor(Date.now() / 1000));
       let resolveFinal;
       const finalPromise = new Promise(resolve => { resolveFinal = resolve; });
-      current = { id, row, stake, recovery, contract: cfg.contract, prediction: cfg.prediction, duration: cfg.duration, pipDecimals: cfg.pipDecimals, symbol: cfg.symbol, earlyRead: false, earlyLoss: false, earlyWon: null, earlyDigit: null, startEpoch, entryEpoch: null, ticksAfterEntry: 0, tickHistory: [], seenTickIds: new Set(), startedAt: now(), buyLatency: now() - startAt, watchUnsub: null, finalized: false, finalPromise, resolveFinal, exitTickAt: null, lossDetectedAt: null };
+      current = { id, row, stake, recovery, contract: cfg.contract, prediction: tradeBarrier, duration: cfg.duration, pipDecimals: cfg.pipDecimals, symbol: cfg.symbol, earlyRead: false, earlyLoss: false, earlyWon: null, earlyDigit: null, startEpoch, entryEpoch: null, ticksAfterEntry: 0, tickHistory: [], seenTickIds: new Set(), startedAt: now(), buyLatency: now() - startAt, watchUnsub: null, finalized: false, finalPromise, resolveFinal, exitTickAt: null, lossDetectedAt: null };
       if (hooks.speed) hooks.speed(Math.round(now() - startAt));
       if (recovery && pendingLossAt !== null) { const totalMs = Math.round(now() - pendingLossAt); if (hooks.recoveryLatency) hooks.recoveryLatency(totalMs); log('Recovery timing: loss detection -> Deriv buy confirmation ' + totalMs + ' ms.'); pendingLossAt = null; }
       log((recovery ? 'Recovery' : 'Pattern') + ' contract purchased. Stake ' + stake.toFixed(2) + ', contract #' + id + '. Buy response ' + Math.round(current.buyLatency) + ' ms.');
@@ -154,7 +188,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
     const won = isWinDigit(d, trade);
     trade.earlyRead = true; trade.earlyWon = won; trade.earlyDigit = d; trade.lossDetectedAt = now();
     if (won) return;
-    trade.earlyLoss = true; pendingLossAt = cfg.immediate ? now() : null;
+    trade.earlyLoss = true; recoveryBarrier = momentumBarrier; pendingLossAt = cfg.immediate ? now() : null;
     if (hooks.lossDetected) hooks.lossDetected({ source, digit: d, tickToDetectionMs: trade.exitTickAt ? Math.round(trade.lossDetectedAt - trade.exitTickAt) : null });
     st.stake = round2(trade.stake * cfg.mult); st.recovery += 1; st.pattern = 0;
     const maxReached = cfg.maxRecovery > 0 && st.recovery > cfg.maxRecovery;
@@ -181,7 +215,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
 
     // Non-critical UI work happens only after the recovery request has been started.
     pushStats();
-    if (recoveryTask) log('Losing exit digit ' + d + ' identified by ' + source + '. Immediate recovery path started' + (trade.exitTickAt ? ' (' + Math.max(0, Math.round(trade.lossDetectedAt - trade.exitTickAt)) + ' ms after tick received)' : '') + '.');
+    if (recoveryTask) log('Losing exit digit ' + d + ' identified by ' + source + '. Momentum-selected recovery barrier: ' + recoveryBarrier + '. Immediate recovery path started' + (trade.exitTickAt ? ' (' + Math.max(0, Math.round(trade.lossDetectedAt - trade.exitTickAt)) + ' ms after tick received)' : '') + '.');
     else if (maxReached) {
       status('Waiting for pattern');
       log('Maximum recovery steps reached; waiting for a fresh entry pattern with martingale stake retained.');
@@ -348,6 +382,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
   function onTick(t) {
     if (!running || manualPaused || t.symbol !== cfg.symbol) return;
     const d = digitFromQuote(t.quote, cfg.pipDecimals);
+    addMomentumTick(d);
     if (hooks.tick) hooks.tick(d);
     const arrivedAt = now();
     const tickItem = { seq: ++tickSequence, epoch: Number(t.epoch), tickId: t.tickId, digit: d, symbol: t.symbol, receivedAt: arrivedAt };
@@ -364,10 +399,10 @@ function startProMatcherEngine(deps, cfg, hooks) {
     }
   }
   offTick = deps.onTick(onTick);
-  offReconnect = deps.onReconnect ? deps.onReconnect(() => { closeQuote(); closeSharedContractFeed(); contractWatchers.forEach(w => { w.resetOwn(); w.openOwn(); }); ensureSharedContractFeed(); if (running) { ensureQuote(current ? round2(current.stake * cfg.mult) : st.stake); st.pattern = 0; tickBuffer.length = 0; fast.enabled = false; fast.k = null; fast.streak = 0; fast.need = 3; log('Connection restored; contract monitoring and cached recovery quote re-established. Entry pattern restarted using fresh ticks.'); } else if (ended) completeStoppedRun(); }) : null;
+  offReconnect = deps.onReconnect ? deps.onReconnect(() => { closeQuote(); closeSharedContractFeed(); contractWatchers.forEach(w => { w.resetOwn(); w.openOwn(); }); ensureSharedContractFeed(); if (running) { ensureQuote(current ? round2(current.stake * cfg.mult) : st.stake); st.pattern = 0; tickBuffer.length = 0; momentumTicks.length = 0; momentumBarrier = Number(cfg.prediction); fast.enabled = false; fast.k = null; fast.streak = 0; fast.need = 3; log('Connection restored; contract monitoring and cached recovery quote re-established. Entry pattern restarted using fresh ticks.'); } else if (ended) completeStoppedRun(); }) : null;
   watchdog = setInterval(() => { if (running && !deps.isOpen()) status('Reconnecting'); }, 500);
   ensureQuote(st.stake); pushStats(); status('Waiting for pattern');
-  log('Started: waiting for ' + cfg.patternCount + ' consecutive digits WITHOUT barrier ' + cfg.prediction + ', then ' + (cfg.contract === 'DIGITMATCH' ? 'Matches ' : 'Differs ') + cfg.prediction + '. Fast recovery calibration requires three exact entry/exit timestamp matches before local exit-tick prediction is enabled.');
+  log('Started: waiting for ' + cfg.patternCount + ' consecutive digits WITHOUT barrier ' + cfg.prediction + ', then ' + (cfg.contract === 'DIGITMATCH' ? 'Matches ' : 'Differs ') + cfg.prediction + '. Recovery barriers use the strongest frequency-rate increase between the older 12 and latest 13 ticks of a rolling 25-tick window; ties use latest-13 frequency.');
   return {
     done,
     pause() { if (!running || manualPaused) return; manualPaused = true; closeQuote(); status('Paused'); log('Manually paused. Market ticks are ignored until Resume.'); },
@@ -382,7 +417,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
       Object.assign(cfg, next);
       closeQuote();
       if (patternChanged) st.pattern = 0;
-      if (changed) tickBuffer.length = 0;
+      if (changed) { tickBuffer.length = 0; momentumTicks.length = 0; momentumBarrier = Number(cfg.prediction); recoveryBarrier = null; }
       if (exitTimingChanged) { fast.enabled = false; fast.k = null; fast.streak = 0; fast.need = 3; }
       if (!current && st.recovery === 0) st.stake = cfg.stake;
       ensureQuote(current ? round2(current.stake * cfg.mult) : st.stake);
