@@ -19,7 +19,7 @@
   };
 
   let session = null, sessionSymbol = null, historySymbol = null, history = [], cellRefs = [], historySeq = 0;
-  let previousProfit = 0, previousTrades = 0;
+  let previousProfit = 0, previousTrades = 0, digitRenderScheduled = false;
   const WINDOW_CHOICES = [1000, 500, 250, 100, 50, 25];
   const WINDOW_KEY = 'algotrade.digitWindow';
   let digitWindow = (() => { try { const n = Number(localStorage.getItem(WINDOW_KEY)); return WINDOW_CHOICES.includes(n) ? n : 1000; } catch (_) { return 1000; } })();
@@ -129,10 +129,19 @@
     if (typeof selectSymbol === 'function') selectSymbol(symbol, meta.displayName);
     syncMarket(); showMessage('');
   });
+  function scheduleDigitRender() {
+    if (!tabVisible() || digitRenderScheduled) return;
+    digitRenderScheduled = true;
+    requestAnimationFrame(() => {
+      digitRenderScheduled = false;
+      if (tabVisible()) renderDigits();
+    });
+  }
   document.addEventListener('algotrade:tick', e => {
     const t = e.detail; if (!t || t.symbol !== historySymbol) return;
     const meta = symbolMeta(historySymbol); history.push(Number(Number(t.quote).toFixed(decimalPlaces(meta)).slice(-1)));
-    if (history.length > 1000) history.shift(); if (tabVisible()) renderDigits();
+    if (history.length > 1000) history.shift();
+    scheduleDigitRender();
   });
 
   for (let d = 0; d <= 9; d++) { const o = document.createElement('option'); o.value = String(d); o.textContent = String(d); el.digit.appendChild(o); }
@@ -171,7 +180,7 @@
   function buildDeps() {
     return {
       send: sendWithDiagnosis, subscribe: (req, cb) => derivAPI.subscribe(req, cb),
-      onTick: fn => { const h = e => fn(e.detail); document.addEventListener('algotrade:tick', h); return () => document.removeEventListener('algotrade:tick', h); },
+      onTick: fn => { const h = e => fn(e.detail); document.addEventListener('algotrade:tick', h, true); return () => document.removeEventListener('algotrade:tick', h, true); },
       onReconnect: fn => { const h = () => fn(); document.addEventListener('algotrade:reconnected', h); return () => document.removeEventListener('algotrade:reconnected', h); },
       isOpen: () => !!derivAPI.ws && derivAPI.ws.readyState === WebSocket.OPEN,
       socketId: () => derivAPI.ws || null
