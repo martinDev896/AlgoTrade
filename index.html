@@ -1013,41 +1013,99 @@
 
       <!-- ============ TAB: PRO MATCHER ============ -->
       <div id="tab-pro-matcher" class="tab-panel hidden">
-        <div class="pm-workspace">
-          <section class="pm-card pm-config">
-            <div class="pm-heading"><div><span class="pm-eyebrow">AUTOMATED DIGITS STRATEGY</span><h2>Pro Matcher</h2><p>Matches / Differs with pattern-based entry and rapid recovery.</p></div><span id="pm-status" class="pm-status">Stopped</span></div>
-            <div class="pm-grid">
-              <label>Market<select id="pm-market" class="trade-select"></select></label>
-              <label>Contract<select id="pm-contract" class="trade-select"><option value="DIGITMATCH">Matches</option><option value="DIGITDIFF">Differs</option></select></label>
-              <label>Prediction digit<select id="pm-digit" class="trade-select"></select></label>
-              <label>Consecutive digit pattern<input id="pm-pattern" type="number" min="1" max="20" value="3"></label>
-              <label>Contract duration (ticks)<input id="pm-duration" type="number" min="1" max="10" value="1"></label>
-              <label>Initial stake<input id="pm-stake" type="number" min="0.35" step="0.01" value="0.35"></label>
-              <label>Martingale multiplier<input id="pm-mult" type="number" min="1" step="0.01" value="2"></label>
-              <label>Maximum recovery steps (0 = unlimited)<input id="pm-max-recovery" type="number" min="0" max="50" value="10"></label>
-              <label>Maximum stake<input id="pm-max-stake" type="number" min="0.35" step="0.01" value="100"></label>
-              <label>Take profit<input id="pm-tp" type="number" min="0.01" step="0.01" value="10"></label>
-              <label>Stop loss<input id="pm-sl" type="number" min="0.01" step="0.01" value="10"></label>
-              <label class="pm-check"><input id="pm-immediate" type="checkbox" checked> Immediate Recovery</label>
+        <div class="sniper-workspace">
+          <div class="sniper-card">
+            <div class="sniper-meta">
+              <span>Trading <b id="pm-market-line">—</b></span>
+              <span id="pm-banner" class="sniper-banner hidden"></span>
             </div>
-            <div class="pm-actions"><button id="pm-run" class="btn-primary">▶ Run</button><button id="pm-pause" class="pm-pause" disabled>Ⅱ Pause</button><button id="pm-stop" class="btn-secondary" disabled>■ Stop</button></div>
-            <div id="pm-message" class="pm-message hidden"></div>
-            <p class="pm-footnote">Immediate Recovery ON attempts the next purchase as soon as a losing exit is identified. Deriv server processing, proposal validity and network latency still affect acceptance.</p>
-          </section>
-          <section class="pm-card">
-            <div class="pm-metrics">
-              <div><small>Profit / Loss</small><strong id="pm-profit">0.00</strong></div>
-              <div><small>Current stake</small><strong id="pm-next-stake">0.35</strong></div>
-              <div><small>Recovery step</small><strong id="pm-recovery-step">0</strong></div>
-              <div><small>Contracts</small><strong id="pm-trades">0</strong></div>
-              <div><small>Wins</small><strong id="pm-wins">0</strong></div>
-              <div><small>Losses</small><strong id="pm-losses">0</strong></div>
+            <p id="pm-hint" class="sniper-hint">Wait for the configured number of consecutive digits that do not match the selected barrier, then enter the selected Matches or Differs contract.</p>
+
+            <div class="sniper-fieldrow">
+              <span class="sniper-rowtitle">Entry</span>
+              <label class="fld" title="The contract to purchase after the entry pattern is met."><span>Trade type</span>
+                <select id="pm-contract" class="trade-select"><option value="DIGITMATCH">Matches</option><option value="DIGITDIFF">Differs</option></select></label>
+              <label class="fld" title="The selected barrier / prediction digit."><span>Barrier</span>
+                <select id="pm-digit" class="trade-select"></select></label>
+              <div class="fld-pair">
+                <label class="fld" title="How many consecutive digits different from the selected barrier are required before entry."><span>Digits without barrier · in a row</span>
+                  <input id="pm-pattern" type="number" min="1" max="20" step="1" value="3" class="trade-input ch2" /></label>
+                <label class="fld" title="Contract duration in ticks."><span>Ticks</span>
+                  <input id="pm-duration" type="number" min="1" max="10" step="1" value="1" class="trade-input ch2" /></label>
+              </div>
             </div>
-            <div class="pm-live"><span>Last digit <b id="pm-last-digit">—</b></span><span>Pattern progress <b id="pm-pattern-progress">0 / 3</b></span><span>Execution <b id="pm-speed">—</b></span></div>
-            <h3>Trade history</h3>
-            <div class="pm-table-wrap"><table class="pm-table"><thead><tr><th>#</th><th>Contract</th><th>Stake</th><th>Result</th><th>Profit</th><th>Recovery</th></tr></thead><tbody id="pm-history"><tr><td colspan="6" class="pm-empty">No trades yet.</td></tr></tbody></table></div>
-            <h3>Activity log</h3><div id="pm-log" class="pm-log">Ready. Configure your entry pattern and press Run.</div>
-          </section>
+
+            <div class="sniper-fieldrow">
+              <span class="sniper-rowtitle">Recovery &amp; limits</span>
+              <label class="fld" title="Maximum consecutive recovery trades (0 = unlimited)."><span>Max recovery</span>
+                <input id="pm-max-recovery" type="number" min="0" max="50" step="1" value="10" class="trade-input ch2" /></label>
+              <label class="fld"><span>Stake</span>
+                <input id="pm-stake" type="number" min="0.35" step="0.01" value="0.35" class="trade-input ch5" /></label>
+              <label class="fld" title="The stake is multiplied by this after every loss."><span>Multiplier</span>
+                <input id="pm-mult" type="number" min="1" step="0.01" value="2" class="trade-input ch3" /></label>
+              <label class="fld"><span>Maximum stake</span>
+                <input id="pm-max-stake" type="number" min="0.35" step="0.01" value="100" class="trade-input ch5" /></label>
+              <label class="fld"><span>Take profit</span>
+                <input id="pm-tp" type="number" min="0.01" step="0.01" value="10" class="trade-input ch5" /></label>
+              <label class="fld"><span>Stop loss</span>
+                <input id="pm-sl" type="number" min="0.01" step="0.01" value="10" class="trade-input ch5" /></label>
+            </div>
+
+            <div class="sniper-options">
+              <label for="pm-immediate" title="ON: attempt recovery immediately after a losing exit. OFF: retain the increased stake and wait for a fresh entry pattern."><input id="pm-immediate" type="checkbox" checked /> Immediate recovery</label>
+            </div>
+
+            <div class="sniper-actions">
+              <button id="pm-run" class="btn-buy btn-buy-green">▶ Run</button>
+              <button id="pm-stop" class="btn-buy btn-buy-red" disabled>■ Stop</button>
+              <button id="pm-pause" class="btn-buy btn-buy-yellow" disabled>Ⅱ Pause</button>
+            </div>
+            <div class="sniper-dash">
+              <span id="pm-status" class="sniper-chip">Idle</span>
+              <div class="sniper-tile">
+                <span class="sniper-tile-label">Profit / Loss</span>
+                <b id="pm-profit" class="sniper-big">0.00</b>
+                <small id="pm-last" class="sniper-last"></small>
+                <div class="sniper-counts">
+                  <span>Trades: <b id="pm-trades">0</b></span>
+                  <span class="won">Won: <b id="pm-wins">0</b></span>
+                  <span class="lost">Lost: <b id="pm-losses">0</b></span>
+                </div>
+              </div>
+              <div class="sniper-tile">
+                <span class="sniper-tile-label">Next stake</span>
+                <b id="pm-next-stake" class="sniper-big">—</b>
+                <small>Recovery level: <b id="pm-recovery-step">0</b></small>
+                <small>Pattern: <b id="pm-pattern-progress">0 / 3</b></small>
+                <small>Loss → buy: <b id="pm-speed">—</b></small>
+              </div>
+            </div>
+            <div id="pm-message" class="sniper-msg hidden"></div>
+          </div>
+
+          <!-- Pro Matcher uses the same digit-distribution widget as Sniper Trader. -->
+          <div class="sniper-card sniper-digits">
+            <div class="sniper-digits-head">
+              <p id="pm-digits-label" class="digits-label">Last digit distribution — last 1,000 ticks</p>
+              <div class="sniper-digits-controls">
+                <select id="pm-window" class="trade-select sniper-window-select" aria-label="Number of ticks used for the percentages">
+                  <option value="1000" selected>1,000 ticks</option><option value="500">500 ticks</option><option value="250">250 ticks</option><option value="100">100 ticks</option><option value="50">50 ticks</option><option value="25">25 ticks</option>
+                </select>
+                <select id="pm-market-select" class="trade-select sniper-market-select" aria-label="Market used by Pro Matcher and the digit widget"></select>
+              </div>
+            </div>
+            <p id="pm-digits-note" class="sniper-note hidden">Pick a synthetic index to see its digit percentages.</p>
+            <div id="pm-digits-row" class="digits-row"></div>
+          </div>
+
+          <div class="sniper-card">
+            <div class="ph-hist-head"><h3>Trade history</h3><span class="ph-hist-note">Every row represents a Deriv contract. * = provisional exit-digit result awaiting settlement confirmation.</span></div>
+            <div class="ph-table-wrap">
+              <table class="ph-table"><thead><tr><th class="c-id">#</th><th class="c-stage">Stage</th><th class="c-contract">Contract</th><th class="c-stake r">Stake</th><th class="c-result">Result</th><th class="c-pl r">Profit / loss</th></tr></thead><tbody id="pm-hist-body"></tbody></table>
+              <div id="pm-hist-empty" class="ph-empty">No trades yet. Press Run to start.</div>
+            </div>
+          </div>
+          <div class="sniper-card"><h3>Activity log</h3><div id="pm-log" class="pm-log">Ready. Configure the barrier and entry pattern, then press Run.</div></div>
         </div>
       </div>
 
