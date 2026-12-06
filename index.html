@@ -27,6 +27,55 @@
 <link rel="stylesheet" href="css/market-momentum.css" />
 <link rel="stylesheet" href="css/step-index-hedge.css" />
 <link rel="stylesheet" href="css/pro-matcher.css" />
+<style>
+/* Logged-out home screen only: keep the artwork behind readable content. */
+#connect-screen.hero {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background-color: #071426;
+}
+#connect-screen.hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background-image: url("images/Background.jpeg");
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: cover;
+  opacity: 0.24;
+  pointer-events: none;
+}
+#connect-screen.hero > * {
+  position: relative;
+  z-index: 1;
+}
+#connect-screen .connect-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+#connect-screen #signup-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  box-sizing: border-box;
+  background: #ffffff;
+  color: #10243a;
+  border: 1px solid rgba(255,255,255,.75);
+}
+#connect-screen #signup-btn:hover {
+  background: #e8f1fb;
+}
+@media (max-width: 480px) {
+  #connect-screen .connect-actions { width: 100%; }
+  #connect-screen .connect-actions > * { min-width: 140px; }
+}
+</style>
 </head>
 <body>
 
@@ -72,9 +121,14 @@
         Connect your Deriv account to place trades here. Balances, positions and
         history stay in sync with Deriv itself — nothing happens anywhere else.
       </p>
-      <button id="connect-btn" class="btn-primary">
-        Connect to Deriv
-      </button>
+      <div class="connect-actions">
+        <button id="connect-btn" class="btn-primary" type="button">
+          Sign in
+        </button>
+        <a id="signup-btn" class="btn-primary" href="https://t.deriv.link?t=AXCAC5GYBRMX" target="_blank" rel="noopener noreferrer">
+          Sign up
+        </a>
+      </div>
       <p class="fineprint">You'll be redirected to Deriv to log in and authorize this app.</p>
     </section>
 
@@ -1019,12 +1073,12 @@
               <span>Trading <b id="pm-market-line">—</b></span>
               <span id="pm-banner" class="sniper-banner hidden"></span>
             </div>
-            <p id="pm-hint" class="sniper-hint">Matches-only strategy: automatically select the highest-percentage digit when its appearance is at least 18% in the latest 25 ticks. The bot auto-pauses and rescans when no digit qualifies.</p>
+            <p id="pm-hint" class="sniper-hint">Matches-only strategy: automatically select the strongest rising-momentum digit when its appearance is at least 18% in the latest 25 ticks. The bot auto-pauses and rescans when no digit qualifies.</p>
 
             <div class="sniper-fieldrow">
               <span class="sniper-rowtitle">Entry strategy</span>
               <div class="fld"><span>Contract type</span><b>Matches (automatic)</b></div>
-              <div class="fld"><span>Digit eligibility</span><b>Highest frequency · ≥18%</b></div>
+              <div class="fld"><span>Digit eligibility</span><b>Rising momentum · ≥18%</b></div>
               <div class="fld"><span>Analysis window</span><b>Latest 25 ticks</b></div>
               <label class="fld" title="Contract duration in ticks."><span>Ticks</span>
                 <input id="pm-duration" type="number" min="1" max="10" step="1" value="1" class="trade-input ch2" /></label>
