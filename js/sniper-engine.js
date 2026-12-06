@@ -65,10 +65,14 @@ function startSniperEngine(deps, cfg, hooks) {
   let shadowTrade = null;
   let quote = null, offTick = null, offReconnect = null, watchdog = null, lastQuoteStake = null;
   let earlyDisabled = false;
-  // Tick timing (used for the speed readout and for the optional fast loss reading)
+  // Tick timing and timestamped market-feed history for calibrated exit-tick detection.
   let lastTickAt = null, tickInterval = null;   // tickInterval: running average gap between ticks (ms)
-  let current = null;                 // the contract we're waiting on: { confirmedAt, ticks:[{digit,at}], watch, firedEarly, kAtFinal }
-  const fast = { enabled: false, k: null, streak: 0, need: 6 };
+  const tickBuffer = [];
+  let tickSequence = 0;
+  let current = null;                 // the contract we're waiting on
+  // Immediate Recovery automatically enables this fast reader. The separate Fast loss
+  // reading option remains supported for users who want early result reading independently.
+  const fast = { enabled: false, k: null, streak: 0, need: 3 };
   let resolveDone;
   const done = new Promise((res) => { resolveDone = res; });
 
@@ -357,6 +361,7 @@ function startSniperEngine(deps, cfg, hooks) {
   // Re-subscribes if the socket is rebuilt.
   function watchContract(contractId) {
     let unsub = null, offRe = null, finished = false, earlySent = false, gotUpdate = false;
+    let latestEntryEpoch = null;
     let resolveEarly, resolveFinal, rejectFinal;
     let fallbackTimer = null, stallTimer = null, ownTimer = null, ownRl = 0, subSocket = null;
     const openedAt = now();
@@ -387,6 +392,11 @@ function startSniperEngine(deps, cfg, hooks) {
       if (viaFeed) feed.proven = true;
       armStall();
       const settled = poc.is_sold || (poc.status && poc.status !== "open");
+      const entryTime = poc.entry_spot_time ?? poc.entry_tick_time;
+      if (entryTime !== undefined && entryTime !== null && Number.isFinite(Number(entryTime))) {
+        latestEntryEpoch = Number(entryTime);
+        if (current && current.watch === api) setEntryEpoch(current, latestEntryEpoch);
+      }
       if (doDebug) {
         const sig = [poc.status, poc.is_expired, poc.is_sold, poc.exit_tick, poc.tick_count].join("|");
         if (sig !== lastSig) { lastSig = sig; debugUpdate(poc, openedAt, viaFeed ? "stream" : "update"); }   // only when something changed
@@ -433,6 +443,7 @@ function startSniperEngine(deps, cfg, hooks) {
     const api = {
       earlyLoss: earlyLoss,
       final: final,
+      entryEpoch: function () { return latestEntryEpoch; },
       // Fast loss reading: the exit tick has arrived on the tick feed and it is a losing digit.
       triggerEarly: function () { if (!earlySent && !finished) { earlySent = true; tickTrigger = true; resolveEarly({ early: true, fromTick: true }); } },
     };
@@ -548,27 +559,92 @@ function startSniperEngine(deps, cfg, hooks) {
     return null;
   }
 
-  // Fast loss reading: learns how many ticks after the buy the result appears, and switches on only
-  // after the same tick position has predicted the real outcome several trades in a row.
-  function learnFromFinal(rec, actualLoss) {
-    if (!cfg.fastRead || !rec) return;
+  // Fast exit-tick reading is automatically active whenever Immediate Recovery is ON.
+  // The separate Fast loss reading option remains backward-compatible.
+  function fastReadingActive() {
+    return cfg.immediate !== false || !!cfg.fastRead;
+  }
+
+  function processTradeTick(rec, item) {
+    if (!fastReadingActive() || !fast.enabled || !rec || rec.firedEarly ||
+        rec.entryEpoch === null || !Number.isFinite(item.epoch) || item.epoch <= rec.entryEpoch) return;
+
+    if (item.tickId !== undefined && item.tickId !== null) {
+      const key = String(item.tickId);
+      if (rec.seenTickIds.has(key)) return;
+      rec.seenTickIds.add(key);
+    } else if (rec.tickEpochs.has(item.epoch)) {
+      return;
+    } else {
+      rec.tickEpochs.add(item.epoch);
+    }
+
+    rec.ticksAfterEntry++;
+    if (rec.ticksAfterEntry === fast.k && digitLoses(item.digit)) {
+      rec.firedEarly = true;
+      rec.exitTickAt = item.receivedAt || now();
+      if (rec.watch) rec.watch.triggerEarly();
+    }
+  }
+
+  // Deriv's entry_spot_time / exit_spot_time are authoritative. Calibrate the number
+  // of market-feed ticks strictly between those timestamps; never train on a guessed
+  // tick position based on when the browser happened to receive a settlement message.
+  function setEntryEpoch(rec, epoch) {
+    const value = Number(epoch);
+    if (!rec || !Number.isFinite(value) || value <= 0 || rec.entryEpoch === value) return;
+    rec.entryEpoch = value;
+    rec.ticksAfterEntry = 0;
+    rec.seenTickIds.clear();
+    rec.tickEpochs.clear();
+
+    const buffered = tickBuffer
+      .filter((x) => x.symbol === cfg.symbol && x.epoch > value)
+      .sort((a, b) => a.seq - b.seq);
+    for (let i = 0; i < buffered.length; i++) processTradeTick(rec, buffered[i]);
+  }
+
+  function learnFromFinal(rec, actualLoss, poc) {
+    if (!fastReadingActive() || !rec || !poc) return;
+    const entryEpoch = Number(poc.entry_spot_time ?? poc.entry_tick_time ?? rec.entryEpoch);
+    const exitEpoch = Number(poc.exit_spot_time ?? poc.exit_tick_time);
+    if (!Number.isFinite(entryEpoch) || !Number.isFinite(exitEpoch) || exitEpoch <= entryEpoch) return;
+
+    const relevant = tickBuffer
+      .filter((x) => x.symbol === cfg.symbol && x.epoch > entryEpoch && x.epoch <= exitEpoch)
+      .sort((a, b) => a.seq - b.seq);
+    const exitTick = relevant.find((x) => x.epoch === exitEpoch);
+    if (!exitTick || !relevant.length) return; // no exact market-feed match: do not train on a guess
+
+    const k = relevant.length;
+    const predictedLoss = digitLoses(exitTick.digit);
+    if (predictedLoss !== actualLoss) {
+      fast.enabled = false;
+      fast.k = null;
+      fast.streak = 0;
+      fast.need = 10;
+      log("Fast exit-tick calibration rejected: the market-feed digit did not match Deriv settlement. Re-learning required.");
+      return;
+    }
+
     if (fast.enabled) {
-      const t = rec.ticks[fast.k - 1];
-      if (t && digitLoses(t.digit) !== actualLoss) {
-        fast.enabled = false; fast.streak = 0; fast.need = 10;
-        log("Fast loss reading switched off: tick " + fast.k + " did not match Deriv's result. It will re-learn.");
+      if (k !== fast.k) {
+        fast.enabled = false;
+        fast.k = k;
+        fast.streak = 1;
+        fast.need = 6;
+        log("Fast exit-tick offset changed; recalibrating before using early recovery.");
       }
       return;
     }
-    const k = rec.kAtFinal;
-    const t = k ? rec.ticks[k - 1] : null;
-    if (!t) { fast.streak = 0; return; }
-    if (digitLoses(t.digit) === actualLoss) {
-      if (k === fast.k) fast.streak++; else { fast.k = k; fast.streak = 1; }
-    } else { fast.k = null; fast.streak = 0; }
+
+    if (fast.k === k) fast.streak++;
+    else { fast.k = k; fast.streak = 1; }
+
     if (fast.streak >= fast.need) {
       fast.enabled = true;
-      log("Fast loss reading ON: the result is decided by tick " + fast.k + " after the buy (confirmed on " + fast.streak + " trades in a row).");
+      log("Ultra-fast loss detection enabled: Deriv entry/exit timestamps confirmed tick offset " +
+          fast.k + " across " + fast.streak + " contracts.");
     }
   }
 
@@ -576,10 +652,10 @@ function startSniperEngine(deps, cfg, hooks) {
   function reconcile(poc, stakeAtTrade, seenAt, fromTick, rec) {
     const actual = Number(poc.profit) || 0;
     log("timing: Deriv's final 'sold' update came " + ms(seenAt, now()) + " after the loss was seen from the exit tick.");
-    if (!wonOf(poc)) learnFromFinal(rec, true);
+    if (!wonOf(poc)) learnFromFinal(rec, true, poc);
     if (wonOf(poc)) {
       earlyDisabled = true;
-      if (fromTick) { fast.enabled = false; fast.streak = 0; fast.need = 10; }
+      fast.enabled = false; fast.k = null; fast.streak = 0; fast.need = 10;
       st.wins++;
       st.profit = round2(st.profit + actual + stakeAtTrade); // replace the assumed loss with the real result
       log(fromTick
@@ -629,8 +705,12 @@ function startSniperEngine(deps, cfg, hooks) {
         if (hooks.bought) hooks.bought({ stake: stakeNow, contractId: bought.buy.contract_id });
 
         const watch = watchContract(bought.buy.contract_id);
-        current = { confirmedAt: confirmedAt, ticks: [], watch: watch, firedEarly: false, kAtFinal: null };
+        current = {
+          confirmedAt: confirmedAt, ticks: [], watch: watch, firedEarly: false, kAtFinal: null,
+          entryEpoch: null, ticksAfterEntry: 0, seenTickIds: new Set(), tickEpochs: new Set(), exitTickAt: null
+        };
         const rec = current;
+        if (watch.entryEpoch()) setEntryEpoch(rec, watch.entryEpoch());
         const row = tradeRow(stage, (cfg.contract === "DIGITOVER" ? "Over " : "Under ") + cfg.prediction, stakeNow, bought.buy.contract_id);
         if (hooks.trade) hooks.trade(Object.assign({}, row));
         const first = await Promise.race([watch.earlyLoss, watch.final]);
@@ -646,7 +726,7 @@ function startSniperEngine(deps, cfg, hooks) {
         } else {
           won = wonOf(first);
           profit = Number(first.profit) || 0;
-          learnFromFinal(rec, !won);
+          learnFromFinal(rec, !won, first);
         }
 
         const wasRecoveryTrade = stage === "Recovery";
@@ -693,7 +773,8 @@ function startSniperEngine(deps, cfg, hooks) {
   offReconnect = deps.onReconnect ? deps.onReconnect(function () {
     st.window.length = 0;
     disarm();
-    fast.enabled = false; fast.streak = 0;
+    fast.enabled = false; fast.k = null; fast.streak = 0; fast.need = 3;
+    tickBuffer.length = 0;
     quote = null;
     if (lastQuoteStake !== null) ensureQuote(lastQuoteStake);
     feed.unsub = null; feed.socket = null;       // the old stream died with the old connection
@@ -716,13 +797,22 @@ function startSniperEngine(deps, cfg, hooks) {
       if (gap > 50 && gap < 10000) tickInterval = tickInterval === null ? gap : tickInterval * 0.7 + gap * 0.3;
     }
     lastTickAt = arrivedAt;
-    if (current) {
-      current.ticks.push({ digit: digit, at: arrivedAt });
-      if (cfg.fastRead && fast.enabled && !current.firedEarly && current.ticks.length === fast.k && digitLoses(digit)) {
-        current.firedEarly = true;
-        current.watch.triggerEarly();
-      }
+    if (current) current.ticks.push({ digit: digit, at: arrivedAt });
+
+    const tickItem = {
+      seq: ++tickSequence,
+      epoch: Number(t.epoch),
+      tickId: t.tickId,
+      digit: digit,
+      symbol: t.symbol,
+      receivedAt: arrivedAt
+    };
+    if (Number.isFinite(tickItem.epoch)) {
+      tickBuffer.push(tickItem);
+      if (tickBuffer.length > 300) tickBuffer.shift();
+      if (current) processTradeTick(current, tickItem);
     }
+
     st.window.push(digit);
     if (st.window.length > cfg.nDigits) st.window.shift();
     if (hooks.tickDigit) hooks.tickDigit(digit);
