@@ -195,7 +195,7 @@
     setWindow(25);
     if (historySymbol !== c.symbol || history.length < 25) await loadHistory(c.symbol);
     c.initialDigits = history.slice(-25);
-    showMessage(''); resetStats(c.stake); el.log.textContent = 'Started. Scanning the latest 25 ticks for a Matches digit with rising momentum and at least 18% appearance.';
+    showMessage(''); resetStats(c.stake); el.log.textContent = 'Started. Scanning the latest 25 ticks for the highest-frequency Matches digit with at least 18% appearance.';
     el.speed.textContent = '—'; sessionSymbol = c.symbol;
     session = startProMatcherEngine(buildDeps(), c, {
       log, status: setStatus, stats: renderStats, trade: addTrade,
