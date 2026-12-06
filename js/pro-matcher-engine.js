@@ -14,7 +14,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
   let running = true, manualPaused = false, autoPaused = false, ended = false, buying = false, current = null, quotePool = null, pendingImmediate = false, selectedBarrier = null;
   let offTick = null, offReconnect = null, watchdog = null, pendingLossAt = null;
   const tickBuffer = []; let tickSequence = 0; let fastReadDisabled = false;
-  const momentumTicks = (Array.isArray(cfg.initialDigits) ? cfg.initialDigits.slice(-25) : []).map(Number).filter(d => Number.isInteger(d) && d >= 0 && d <= 9); let momentumBarrier = null;
+  const frequencyTicks = (Array.isArray(cfg.initialDigits) ? cfg.initialDigits.slice(-25) : []).map(Number).filter(d => Number.isInteger(d) && d >= 0 && d <= 9);
   // Learn the exact exit-tick offset from Deriv's authoritative entry_spot_time /
   // exit_spot_time fields. Never guess the exit tick from the time the BUY request began.
   const fast = { enabled: false, k: null, streak: 0, need: 3 };
@@ -47,50 +47,48 @@ function startProMatcherEngine(deps, cfg, hooks) {
     const first = quotePool && quotePool.get(0);
     if (!first || qKey(first.stake) !== qKey(stake)) openQuote(stake);
   }
-  function momentumLeader() {
-    if (momentumTicks.length < 25) return null;
-    const older = momentumTicks.slice(0, 12), recent = momentumTicks.slice(12);
-    const oldCounts = new Array(10).fill(0), recentCounts = new Array(10).fill(0), totalCounts = new Array(10).fill(0);
-    older.forEach(d => { oldCounts[d]++; totalCounts[d]++; });
-    recent.forEach(d => { recentCounts[d]++; totalCounts[d]++; });
-    let best = null;
+  function frequencyLeader() {
+    if (frequencyTicks.length < 25) return null;
+    const counts = new Array(10).fill(0);
+    frequencyTicks.forEach(d => { counts[d]++; });
+    const highest = Math.max(...counts);
+    // 18% of 25 ticks is 4.5 ticks, so at least 5 appearances (20%) are required.
+    if (highest < 5) return null;
+    const tied = [];
     for (let d = 0; d <= 9; d++) {
-      const scoreNumerator = recentCounts[d] * 12 - oldCounts[d] * 13; // exact comparison over denominator 156
-      const score = scoreNumerator / 156;
-      const appearance = totalCounts[d] / 25 * 100;
-      // Require positive recent momentum and at least 18% appearance (5/25 = 20%).
-      if (scoreNumerator <= 0 || totalCounts[d] < 5) continue;
-      const candidate = { digit: d, score, scoreNumerator, appearance, recentCount: recentCounts[d], totalCount: totalCounts[d] };
-      if (!best || candidate.scoreNumerator > best.scoreNumerator ||
-          (candidate.scoreNumerator === best.scoreNumerator && candidate.recentCount > best.recentCount) ||
-          (candidate.scoreNumerator === best.scoreNumerator && candidate.recentCount === best.recentCount && candidate.digit === selectedBarrier)) best = candidate;
+      if (counts[d] === highest) tied.push(d);
     }
-    return best;
+    // Avoid unnecessary barrier changes when digits share the highest percentage.
+    const digit = tied.includes(selectedBarrier) ? selectedBarrier : tied[0];
+    return { digit, count: highest, appearance: highest / 25 * 100, tiedDigits: tied };
   }
   function refreshSelection() {
-    const candidate = momentumLeader();
+    const candidate = frequencyLeader();
     if (!candidate) {
-      selectedBarrier = null; momentumBarrier = null;
-      if (!autoPaused) log('No digit currently meets both conditions: positive rising momentum and at least 18% appearance in the latest 25 ticks. Auto-pausing and rescanning.');
+      selectedBarrier = null;
+      if (!autoPaused) log('No digit has at least 18% appearance in the latest 25 ticks. Auto-pausing and rescanning.');
       autoPaused = true;
       if (!manualPaused && running) status('Auto-paused — scanning');
+      if (hooks.selection) hooks.selection(null, null, autoPaused);
       return null;
     }
+    const previousBarrier = selectedBarrier;
     const changed = selectedBarrier !== candidate.digit;
-    selectedBarrier = candidate.digit; momentumBarrier = candidate.digit;
+    selectedBarrier = candidate.digit;
     if (autoPaused) {
       autoPaused = false;
       if (!manualPaused && running) status(current ? 'Trade open' : 'Monitoring selected digit');
-      log('Eligible digit found. Automatically resuming with Matches ' + selectedBarrier + ' (' + candidate.appearance.toFixed(1) + '% appearance; rising momentum).');
+      log('Eligible digit found. Automatically resuming with Matches ' + selectedBarrier + ' (' + candidate.appearance.toFixed(1) + '% appearance).');
     } else if (changed) {
-      log('Automatic Matches barrier changed to ' + selectedBarrier + ' (' + candidate.appearance.toFixed(1) + '% appearance; rising momentum).');
+      log('Automatic Matches barrier changed from ' + (previousBarrier === null ? 'none' : previousBarrier) + ' to ' + selectedBarrier + ' (' + candidate.appearance.toFixed(1) + '% appearance).');
     }
+    if (hooks.selection) hooks.selection(candidate, selectedBarrier, autoPaused);
     return candidate;
   }
-  function addMomentumTick(d) {
-    if (!Number.isInteger(d) || d < 0 || d > 9) return;
-    momentumTicks.push(d);
-    if (momentumTicks.length > 25) momentumTicks.shift();
+  function addFrequencyTick(d) {
+    if (!Number.isInteger(d) || d < 0 || d > 9) return null;
+    frequencyTicks.push(d);
+    if (frequencyTicks.length > 25) frequencyTicks.shift();
     return refreshSelection();
   }
   function pushStats() { stats({ profit: st.profit, trades: st.trades, wins: st.wins, losses: st.losses, stake: st.stake, recovery: st.recovery, pattern: st.pattern }); }
@@ -242,10 +240,10 @@ function startProMatcherEngine(deps, cfg, hooks) {
 
     // Non-critical UI work happens only after the recovery request has been started.
     pushStats();
-    if (recoveryTask) log('Losing exit digit ' + d + ' identified by ' + source + '. Momentum-selected recovery barrier: ' + selectedBarrier + '. Immediate recovery path started' + (trade.exitTickAt ? ' (' + Math.max(0, Math.round(trade.lossDetectedAt - trade.exitTickAt)) + ' ms after tick received)' : '') + '.');
+    if (recoveryTask) log('Losing exit digit ' + d + ' identified by ' + source + '. Frequency-selected recovery barrier: ' + selectedBarrier + '. Immediate recovery path started' + (trade.exitTickAt ? ' (' + Math.max(0, Math.round(trade.lossDetectedAt - trade.exitTickAt)) + ' ms after tick received)' : '') + '.');
     else if (maxReached) {
       status(autoPaused ? 'Auto-paused — scanning' : 'Monitoring selected digit');
-      log('Maximum recovery steps reached; waiting for the next eligible momentum signal with martingale stake retained.');
+      log('Maximum recovery steps reached; waiting for the next eligible frequency signal with martingale stake retained.');
     } else if (nextStop) end(nextStop);
   }
   function setEntryEpoch(trade, epoch) {
@@ -383,7 +381,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
       st.losses++;
       if (!trade.earlyLoss) {
         st.stake = round2(trade.stake * cfg.mult); st.recovery = trade.recovery + 1; st.pattern = 0;
-        if (cfg.maxRecovery > 0 && st.recovery > cfg.maxRecovery) { st.recovery = 0; log('Maximum recovery steps reached; martingale stake retained while waiting for the next eligible momentum signal.'); }
+        if (cfg.maxRecovery > 0 && st.recovery > cfg.maxRecovery) { st.recovery = 0; log('Maximum recovery steps reached; martingale stake retained while waiting for the next eligible frequency signal.'); }
         else if (cfg.immediate) pendingImmediate = true;
       }
     }
@@ -409,7 +407,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
   function onTick(t) {
     if (!running || manualPaused || t.symbol !== cfg.symbol) return;
     const d = digitFromQuote(t.quote, cfg.pipDecimals);
-    const candidate = addMomentumTick(d);
+    const candidate = addFrequencyTick(d);
     if (hooks.selection) hooks.selection(candidate, selectedBarrier, autoPaused);
     if (hooks.tick) hooks.tick(d);
     const arrivedAt = now();
@@ -422,13 +420,13 @@ function startProMatcherEngine(deps, cfg, hooks) {
     buy(st.stake, isRecovery, isRecovery ? 'eligible-recovery' : 'eligible-entry').catch(e => { log('Purchase error: ' + e.message); status('Purchase error'); });
   }
   offTick = deps.onTick(onTick);
-  offReconnect = deps.onReconnect ? deps.onReconnect(() => { closeQuote(); closeSharedContractFeed(); contractWatchers.forEach(w => { w.resetOwn(); w.openOwn(); }); ensureSharedContractFeed(); if (running) { ensureQuote(current ? round2(current.stake * cfg.mult) : st.stake); st.pattern = 0; tickBuffer.length = 0; momentumTicks.length = 0; momentumBarrier = null; selectedBarrier = null; autoPaused = true; fast.enabled = false; fast.k = null; fast.streak = 0; fast.need = 3; log('Connection restored; contract monitoring and cached recovery quote re-established. Entry pattern restarted using fresh ticks.'); } else if (ended) completeStoppedRun(); }) : null;
+  offReconnect = deps.onReconnect ? deps.onReconnect(() => { closeQuote(); closeSharedContractFeed(); contractWatchers.forEach(w => { w.resetOwn(); w.openOwn(); }); ensureSharedContractFeed(); if (running) { ensureQuote(current ? round2(current.stake * cfg.mult) : st.stake); st.pattern = 0; tickBuffer.length = 0; frequencyTicks.length = 0; selectedBarrier = null; autoPaused = true; fast.enabled = false; fast.k = null; fast.streak = 0; fast.need = 3; log('Connection restored; contract monitoring and cached recovery quote re-established. 25-tick frequency scan restarted using fresh ticks.'); } else if (ended) completeStoppedRun(); }) : null;
   watchdog = setInterval(() => { if (running && !deps.isOpen()) status('Reconnecting'); }, 500);
   ensureQuote(st.stake); pushStats();
   const initialCandidate = refreshSelection();
   if (hooks.selection) hooks.selection(initialCandidate, selectedBarrier, autoPaused);
   status(autoPaused ? 'Auto-paused — scanning' : 'Monitoring selected digit');
-  log('Started: Matches-only strategy. The bot selects the digit with the strongest positive frequency-rate momentum between the older 12 and latest 13 ticks, provided its appearance is at least 18% in the rolling 25-tick window. If no digit qualifies, it auto-pauses and keeps rescanning.');
+  log('Started: Matches-only strategy. The bot selects the highest-frequency digit in the latest 25 ticks when its appearance is at least 18% (at least 5 of 25 ticks). Ties retain the currently selected digit where possible; otherwise the lowest tied digit is selected. If no digit qualifies, it auto-pauses and keeps rescanning.');
   if (initialCandidate) buy(st.stake, false, 'initial-signal').catch(e => { log('Initial purchase error: ' + e.message); status('Purchase error'); });
   return {
     done,
@@ -444,7 +442,7 @@ function startProMatcherEngine(deps, cfg, hooks) {
       Object.assign(cfg, next);
       closeQuote();
       if (patternChanged) st.pattern = 0;
-      if (changed) { tickBuffer.length = 0; momentumTicks.length = 0; momentumBarrier = null; selectedBarrier = null; autoPaused = true; }
+      if (changed) { tickBuffer.length = 0; frequencyTicks.length = 0; selectedBarrier = null; autoPaused = true; }
       if (exitTimingChanged) { fast.enabled = false; fast.k = null; fast.streak = 0; fast.need = 3; }
       if (!current && st.recovery === 0) st.stake = cfg.stake;
       ensureQuote(current ? round2(current.stake * cfg.mult) : st.stake);
