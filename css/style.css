@@ -904,3 +904,12 @@ body.app-light-mode .trade-input { background: #FFFFFF; }
 .bot-log-empty { color: var(--text-lo); }
 .bot-log-line { padding: 0.15rem 0; border-bottom: 1px dashed var(--line); }
 .bot-log-line:last-child { border-bottom: none; }
+/* ==========================================================
+   Logged-out home screen background
+   Show the complete artwork while filling the home screen area.
+   ========================================================== */
+#connect-screen.hero::before {
+  background-size: 100% 100% !important;
+  background-position: center center !important;
+  background-repeat: no-repeat !important;
+}
