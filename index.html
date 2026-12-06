@@ -1019,19 +1019,19 @@
               <span>Trading <b id="pm-market-line">—</b></span>
               <span id="pm-banner" class="sniper-banner hidden"></span>
             </div>
-            <p id="pm-hint" class="sniper-hint">Wait for the configured number of consecutive digits that do not match the selected barrier, then enter the selected Matches or Differs contract.</p>
+            <p id="pm-hint" class="sniper-hint">Matches-only strategy: automatically select the strongest rising-momentum digit when its appearance is at least 18% in the latest 25 ticks. The bot auto-pauses and rescans when no digit qualifies.</p>
 
             <div class="sniper-fieldrow">
-              <span class="sniper-rowtitle">Entry</span>
-              <label class="fld" title="The contract to purchase after the entry pattern is met."><span>Trade type</span>
-                <select id="pm-contract" class="trade-select"><option value="DIGITMATCH">Matches</option><option value="DIGITDIFF">Differs</option></select></label>
-              <label class="fld" title="The selected barrier / prediction digit."><span>Barrier</span>
-                <select id="pm-digit" class="trade-select"></select></label>
-              <div class="fld-pair">
-                <label class="fld" title="How many consecutive digits different from the selected barrier are required before entry."><span>Digits without barrier · in a row</span>
-                  <input id="pm-pattern" type="number" min="1" max="20" step="1" value="3" class="trade-input ch2" /></label>
-                <label class="fld" title="Contract duration in ticks."><span>Ticks</span>
-                  <input id="pm-duration" type="number" min="1" max="10" step="1" value="1" class="trade-input ch2" /></label>
+              <span class="sniper-rowtitle">Entry strategy</span>
+              <div class="fld"><span>Contract type</span><b>Matches (automatic)</b></div>
+              <div class="fld"><span>Digit eligibility</span><b>Rising momentum · ≥18%</b></div>
+              <div class="fld"><span>Analysis window</span><b>Latest 25 ticks</b></div>
+              <label class="fld" title="Contract duration in ticks."><span>Ticks</span>
+                <input id="pm-duration" type="number" min="1" max="10" step="1" value="1" class="trade-input ch2" /></label>
+              <div hidden>
+                <select id="pm-contract"><option value="DIGITMATCH">Matches</option></select>
+                <select id="pm-digit"></select>
+                <input id="pm-pattern" type="number" value="1" />
               </div>
             </div>
 
@@ -1052,7 +1052,7 @@
             </div>
 
             <div class="sniper-options">
-              <label for="pm-immediate" title="ON: attempt recovery immediately after a losing exit. OFF: retain the increased stake and wait for a fresh entry pattern."><input id="pm-immediate" type="checkbox" checked /> Immediate recovery</label>
+              <span>Immediate same-tick recovery is always enabled when a qualifying digit is available.</span><input id="pm-immediate" type="checkbox" checked hidden />
             </div>
 
             <div class="sniper-actions">
@@ -1076,14 +1076,14 @@
                 <span class="sniper-tile-label">Next stake</span>
                 <b id="pm-next-stake" class="sniper-big">—</b>
                 <small>Recovery level: <b id="pm-recovery-step">0</b></small>
-                <small>Pattern: <b id="pm-pattern-progress">0 / 3</b></small>
+                <small>Selected digit: <b id="pm-pattern-progress">Scanning 25 ticks…</b></small>
                 <small>Loss → buy: <b id="pm-speed">—</b></small>
               </div>
             </div>
             <div id="pm-message" class="sniper-msg hidden"></div>
           </div>
 
-          <!-- Pro Matcher uses the same digit-distribution widget as Sniper Trader. -->
+          <!-- Pro Matcher uses the same digit-distribution widget as Sniper Trader; strategy uses its 25-tick view. -->
           <div class="sniper-card sniper-digits">
             <div class="sniper-digits-head">
               <p id="pm-digits-label" class="digits-label">Last digit distribution — last 1,000 ticks</p>
