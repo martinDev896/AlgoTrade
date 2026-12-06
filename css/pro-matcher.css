@@ -71,3 +71,5 @@
   #tab-pro-matcher .sniper-tile { min-width: 0; }
   #tab-pro-matcher .sniper-big { font-size: clamp(1.1rem, 7vw, 1.6rem); }
 }
+
+#tab-pro-matcher .sniper-chip.auto-paused { background: #fff0d2; color: #9a6200; }
