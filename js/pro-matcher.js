@@ -52,7 +52,7 @@
     previousProfit = s.profit; previousTrades = s.trades;
     el.nextStake.textContent = Number(s.stake).toFixed(2); el.recovery.textContent = String(s.recovery);
     el.trades.textContent = String(s.trades); el.wins.textContent = String(s.wins); el.losses.textContent = String(s.losses);
-    el.patternProgress.textContent = (s.pattern || 0) + ' / ' + el.pattern.value;
+    if (!el.patternProgress.textContent) el.patternProgress.textContent = 'Scanning 25 ticks…';
   }
   function addTrade(r) {
     if (!r || !r.id) return;
@@ -60,7 +60,7 @@
     if (!tr) { tr = document.createElement('tr'); tr.dataset.rowId = r.id; historySeq++; el.histBody.insertBefore(tr, el.histBody.firstChild); el.histEmpty.classList.add('hidden'); }
     const status = r.status === 'won' ? 'won' : r.status === 'lost' ? 'lost' : 'open';
     const contractName = (r.contract === 'DIGITMATCH' ? 'Matches ' : 'Differs ') + r.prediction;
-    tr.innerHTML = '<td>' + historySeq + '</td><td class="txt">' + (r.recovery ? 'Recovery' : 'Pattern') + '</td><td class="txt">' + contractName + '</td><td class="r">' + Number(r.stake).toFixed(2) + '</td><td class="' + (status === 'won' ? 'ph-won' : status === 'lost' ? 'ph-lost' : 'ph-open') + '">' + (status === 'open' ? 'Open' : status === 'won' ? 'Won' : 'Lost') + '</td><td class="r">' + (r.profit === null ? '—' : signed(r.profit) + (r.confirmed === false ? '*' : '')) + '</td>';
+    tr.innerHTML = '<td>' + historySeq + '</td><td class="txt">' + (r.recovery ? 'Recovery' : 'Entry') + '</td><td class="txt">' + contractName + '</td><td class="r">' + Number(r.stake).toFixed(2) + '</td><td class="' + (status === 'won' ? 'ph-won' : status === 'lost' ? 'ph-lost' : 'ph-open') + '">' + (status === 'open' ? 'Open' : status === 'won' ? 'Won' : 'Lost') + '</td><td class="r">' + (r.profit === null ? '—' : signed(r.profit) + (r.confirmed === false ? '*' : '')) + '</td>';
   }
 
   // The digit widget deliberately uses the same markup, colour ranking and window choices as Sniper Trader.
@@ -111,6 +111,7 @@
     if (!ok) { history = []; historySymbol = null; renderDigits(); }
   }
   function setWindow(n) {
+    if (session && n !== 25) { el.windowSelect.value = '25'; return; }
     if (!WINDOW_CHOICES.includes(n) || n === digitWindow) return;
     digitWindow = n; try { localStorage.setItem(WINDOW_KEY, String(n)); } catch (_) {}
     el.windowSelect.value = String(n); syncMarket(); renderDigits();
@@ -147,19 +148,17 @@
   for (let d = 0; d <= 9; d++) { const o = document.createElement('option'); o.value = String(d); o.textContent = String(d); el.digit.appendChild(o); }
   function readConfig(symbolOverride) {
     const symbol = symbolOverride || AppState.selectedSymbol, meta = symbolMeta(symbol), account = (AppState.accounts || []).find(a => a.account_id === AppState.activeAccountId);
-    return { symbol, pipDecimals: decimalPlaces(meta), currency: account ? account.currency : 'USD', contract: el.contract.value, prediction: Number(el.digit.value), patternCount: Number(el.pattern.value), duration: Number(el.duration.value), stake: Number(el.stake.value), mult: Number(el.mult.value), maxRecovery: Number(el.maxRecovery.value), maxStake: Number(el.maxStake.value), tp: Number(el.tp.value), sl: Number(el.sl.value), immediate: el.immediate.checked, hardStop: true };
+    return { symbol, pipDecimals: decimalPlaces(meta), currency: account ? account.currency : 'USD', contract: 'DIGITMATCH', prediction: 0, patternCount: 1, initialDigits: history.slice(-25), duration: Number(el.duration.value), stake: Number(el.stake.value), mult: Number(el.mult.value), maxRecovery: Number(el.maxRecovery.value), maxStake: Number(el.maxStake.value), tp: Number(el.tp.value), sl: Number(el.sl.value), immediate: true, hardStop: true };
   }
   function validate(c) {
     if (!isSynthetic(symbolMeta(c.symbol))) return 'Choose a synthetic index using the digit widget market selector.';
-    if (!Number.isInteger(c.prediction) || c.prediction < 0 || c.prediction > 9) return 'Choose a barrier digit from 0 to 9.';
-    if (!Number.isInteger(c.patternCount) || c.patternCount < 1 || c.patternCount > 20) return 'Digits without barrier must be between 1 and 20.';
     if (!Number.isInteger(c.duration) || c.duration < 1 || c.duration > 10) return 'Contract duration must be between 1 and 10 ticks.';
     if (!(c.stake >= 0.35) || !(c.mult >= 1)) return 'Stake must be at least 0.35 and multiplier at least 1.';
     if (!Number.isInteger(c.maxRecovery) || c.maxRecovery < 0) return 'Maximum recovery must be zero or greater.';
     if (!(c.maxStake >= c.stake) || !(c.tp > 0) || !(c.sl > 0)) return 'Check maximum stake, take profit and stop loss.';
     return '';
   }
-  function lockInputs(lock) { [el.contract, el.digit, el.pattern, el.duration, el.stake, el.mult, el.maxRecovery, el.maxStake, el.tp, el.sl, el.immediate].forEach(n => n.disabled = lock); }
+  function lockInputs(lock) { [el.duration, el.stake, el.mult, el.maxRecovery, el.maxStake, el.tp, el.sl].forEach(n => n.disabled = lock); }
   function controls(active) {
     el.run.disabled = active; el.stop.disabled = !active; el.pause.disabled = !active;
     el.pause.textContent = session && session.isPaused() ? '▶ Resume' : 'Ⅱ Pause';
@@ -187,17 +186,22 @@
     };
   }
 
-  el.run.addEventListener('click', () => {
-    if (session) return;
+  el.run.addEventListener('click', async () => {
+    if (session || el.run.disabled) return;
     const c = readConfig(), err = validate(c); if (err) { showMessage(err); return; }
     if (!derivAPI.ws || derivAPI.ws.readyState !== WebSocket.OPEN) { showMessage('Connect to Deriv before starting Pro Matcher.'); return; }
     if (AppState.selectedSymbol !== c.symbol) { const m = symbolMeta(c.symbol); if (typeof selectSymbol === 'function') selectSymbol(c.symbol, m.displayName); }
-    showMessage(''); resetStats(c.stake); el.log.textContent = 'Started. Waiting for ' + c.patternCount + ' consecutive digits other than barrier ' + c.prediction + '.';
+    el.run.disabled = true;
+    setWindow(25);
+    if (historySymbol !== c.symbol || history.length < 25) await loadHistory(c.symbol);
+    c.initialDigits = history.slice(-25);
+    showMessage(''); resetStats(c.stake); el.log.textContent = 'Started. Scanning the latest 25 ticks for a Matches digit with rising momentum and at least 18% appearance.';
     el.speed.textContent = '—'; sessionSymbol = c.symbol;
     session = startProMatcherEngine(buildDeps(), c, {
       log, status: setStatus, stats: renderStats, trade: addTrade,
       tick: d => { /* the shared digit widget owns visual tick history */ },
-      pattern: (n, total) => { el.patternProgress.textContent = n + ' / ' + total; },
+      pattern: () => {},
+      selection: (candidate, digit, paused) => { el.patternProgress.textContent = candidate ? ('Matches ' + digit + ' · ' + candidate.appearance.toFixed(1) + '%') : (paused ? 'Auto-paused · rescanning' : 'Scanning 25 ticks…'); },
       speed: ms => { el.speed.textContent = 'buy ' + ms + ' ms'; },
       recoveryDispatch: info => { if (info && Number.isFinite(info.detectedToDispatchMs)) el.speed.textContent = 'sent ' + info.detectedToDispatchMs + ' ms'; },
       recoveryLatency: ms => { el.speed.textContent = 'confirmed ' + ms + ' ms'; }
