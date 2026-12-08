@@ -435,54 +435,98 @@ function startPHReverseEngine(deps, cfg, hooks) {
   // Returns { earlyLoss, final }. `final` resolves with the settled contract (Deriv's confirmed result).
   // `earlyLoss` (only when useEarly) resolves the moment an update shows the contract ended on a LOSING exit digit.
   // Re-subscribes by itself if the socket is rebuilt.
+  // Shared open-contract monitor: one proposal_open_contract subscription serves every
+  // contract bought by this engine. Recovery execution remains driven by the calibrated
+  // live-tick reader above and never waits for this stream's settlement message.
+  const contractWatches = new Map();
+  let sharedPocUnsub = null, sharedPocSocket = null, sharedPocOffReconnect = null;
+  let sharedPocRetryTimer = null, sharedPocRetryDelay = 1000, sharedPocOpening = false;
+
+  function closeSharedPoc() {
+    if (sharedPocUnsub) { try { sharedPocUnsub(); } catch (_) {} }
+    sharedPocUnsub = null; sharedPocSocket = null;
+  }
+  function scheduleSharedPocRetry() {
+    if (ended || !contractWatches.size || sharedPocRetryTimer) return;
+    const delay = sharedPocRetryDelay;
+    sharedPocRetryDelay = Math.min(30000, sharedPocRetryDelay * 2);
+    sharedPocRetryTimer = setTimeout(function () {
+      sharedPocRetryTimer = null;
+      ensureSharedPoc();
+    }, delay);
+  }
+  function handleSharedPocError(err) {
+    log("Contract monitor temporarily unavailable: " + ((err && err.message) || "API error") + ". Retrying without stopping the bot.");
+    closeSharedPoc();
+    scheduleSharedPocRetry();
+  }
+  function ensureSharedPoc() {
+    if (ended || !contractWatches.size || sharedPocOpening) return;
+    const sid = socketId();
+    if (sharedPocUnsub && (sid === null || sharedPocSocket === sid)) return;
+    closeSharedPoc();
+    sharedPocOpening = true;
+    try {
+      // Omitting contract_id asks Deriv for updates covering all open contracts.
+      sharedPocUnsub = deps.subscribe({ proposal_open_contract: 1 }, function (data) {
+        if (ended) return;
+        if (data && data.error) { handleSharedPocError(data.error); return; }
+        const poc = data && data.proposal_open_contract;
+        if (!poc || poc.contract_id === undefined || poc.contract_id === null) return;
+        const watch = contractWatches.get(String(poc.contract_id));
+        if (!watch || watch.finished) return;
+        const settled = poc.is_sold || (poc.status && poc.status !== "open");
+        if (watch.useEarly && !earlyDisabled && !watch.earlySent && (poc.is_expired || settled)) {
+          const d = exitDigitOf(poc);
+          if (d !== null && specLoses(watch.spec, d)) {
+            watch.earlySent = true;
+            watch.resolveEarly({ early: true, fromTick: false });
+          }
+        }
+        if (settled) {
+          learnFastReader(watch.spec, watch, poc);
+          watch.finished = true;
+          contractWatches.delete(String(poc.contract_id));
+          tickWatches.delete(watch);
+          watch.resolveFinal(poc);
+          if (!contractWatches.size) closeSharedPoc();
+        }
+      });
+      sharedPocSocket = socketId();
+      sharedPocRetryDelay = 1000;
+    } catch (e) {
+      handleSharedPocError(e);
+    } finally {
+      sharedPocOpening = false;
+    }
+  }
   function watchContract(contractId, spec, useEarly) {
-    let unsub = null, offRe = null, finished = false, earlySent = false, subSocket = null;
     let resolveEarly, resolveFinal, rejectFinal;
     const earlyLoss = new Promise((res) => { resolveEarly = res; });
     const final = new Promise((res, rej) => { resolveFinal = res; rejectFinal = rej; });
-    const watch = { spec: spec, ticks: [], earlyTriggered: false, earlyLoss: earlyLoss, final: final,
-      triggerEarly: function () { if (!earlySent && !finished) { earlySent = true; resolveEarly({ early: true, fromTick: true }); } } };
-    tickWatches.add(watch);
-    final.catch(noop);
-    const cleanup = function () {
-      finished = true;
-      tickWatches.delete(watch);
-      if (unsub) { try { unsub(); } catch (_) {} }
-      if (offRe) offRe();
-    };
-    const open = function () {
-      if (finished) return;
-      const sid = socketId();
-      if (unsub && sid !== null && subSocket === sid) return;
-      if (unsub) { try { unsub(); } catch (_) {} unsub = null; }
-      try {
-        unsub = deps.subscribe({ proposal_open_contract: 1, contract_id: contractId }, function (data) {
-          if (finished) return;
-          if (data.error) { cleanup(); return rejectFinal(new Error(data.error.message || "Could not watch the contract.")); }
-          const poc = data.proposal_open_contract;
-          if (!poc) return;
-          const settled = poc.is_sold || (poc.status && poc.status !== "open");
-          if (useEarly && !earlyDisabled && !earlySent && (poc.is_expired || settled)) {
-            const d = exitDigitOf(poc);
-            if (d !== null && specLoses(spec, d)) { earlySent = true; resolveEarly({ early: true, fromTick: false }); }
-          }
-          if (settled) {
-            learnFastReader(spec, watch, poc);
-            cleanup(); resolveFinal(poc);
-          }
-        });
-        subSocket = sid;
-      } catch (e) {
-        unsub = null; subSocket = null;
-        waitForConnection().then(
-          function () { if (!finished) open(); },
-          function (err) { if (!finished) { cleanup(); rejectFinal(err); } });
+    const watch = {
+      contractId: String(contractId), spec: spec, useEarly: !!useEarly,
+      ticks: [], earlyTriggered: false, earlySent: false, finished: false,
+      earlyLoss: earlyLoss, final: final, resolveEarly: resolveEarly, resolveFinal: resolveFinal,
+      rejectFinal: rejectFinal,
+      triggerEarly: function () {
+        if (!watch.earlySent && !watch.finished) {
+          watch.earlySent = true; watch.earlyTriggered = true;
+          resolveEarly({ early: true, fromTick: true });
+        }
       }
     };
-    open();
-    offRe = deps.onReconnect ? deps.onReconnect(open) : null;
+    tickWatches.add(watch);
+    final.catch(noop);
+    contractWatches.set(String(contractId), watch);
+    ensureSharedPoc();
     return watch;
   }
+  sharedPocOffReconnect = deps.onReconnect ? deps.onReconnect(function () {
+    closeSharedPoc();
+    if (sharedPocRetryTimer) { clearTimeout(sharedPocRetryTimer); sharedPocRetryTimer = null; }
+    ensureSharedPoc();
+  }) : null;
 
   // One more contract is now open / confirmed. Keeps count so the bot only ends once everything is settled.
   function trackOpen(watch, contractId) {
@@ -508,6 +552,9 @@ function startPHReverseEngine(deps, cfg, hooks) {
     running = false; paused = false; releasePauseWaiters();
     if (offTick) offTick();
     if (offReconnect) offReconnect();
+    if (sharedPocOffReconnect) sharedPocOffReconnect();
+    if (sharedPocRetryTimer) clearTimeout(sharedPocRetryTimer);
+    closeSharedPoc();
     if (watchdog) clearInterval(watchdog);
     reconnectNoticeOn = false;
     autoPaused = false; autoPauseMode = null; autoShadow = null;
