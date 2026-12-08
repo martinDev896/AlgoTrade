@@ -18,9 +18,8 @@
 //             Immediate recovery ON retains the existing immediate re-buy behaviour
 //             and bypasses the digit pattern; OFF requires the active P/K pattern.
 //   RISK      Existing Pro Hedging risk controls and settlement/accounting are retained.
-//   SPEED     When Immediate Recovery is ON, the engine learns the result tick position
-//             from Deriv-confirmed contracts. Once calibrated, a losing exit digit on the
-//             live tick feed starts recovery immediately; final settlement reconciles it.
+//   RESULTS   Contract results are taken from Deriv confirmations; fast recovery keeps
+//             the existing estimated-loss reconciliation behaviour.
 //
 // It talks to Deriv only through `deps` (send / subscribe from the app's own
 // derivAPI), so it uses the same connection, proposal and buy requests as
@@ -72,36 +71,6 @@ function startPHReverseEngine(deps, cfg, hooks) {
   let offTick = null, offReconnect = null, watchdog = null;
   let pendingFinal = null, lastTrace = "";
   const trackedContracts = new Set();
-  // Per-duration calibration mirrors the proven Sniper Trader fast-reading mechanism.
-  const fastReaders = new Map();
-  const tickWatches = new Set();
-  function fastReaderFor(duration) {
-    const key = String(duration);
-    if (!fastReaders.has(key)) fastReaders.set(key, { enabled: false, k: null, streak: 0, need: 6 });
-    return fastReaders.get(key);
-  }
-  function learnFastReader(spec, watch, poc) {
-    if (!cfg.immediate || !watch || !poc) return;
-    const reader = fastReaderFor(spec.duration);
-    const actualLoss = !wonOf(poc);
-    const k = watch.ticks.length;
-    const tick = k ? watch.ticks[k - 1] : null;
-    if (!tick) { reader.streak = 0; return; }
-    if (reader.enabled) {
-      if (reader.k !== k || specLoses(spec, tick.digit) !== actualLoss) {
-        reader.enabled = false; reader.k = null; reader.streak = 0; reader.need = 10;
-        log("Fast recovery reading switched off for " + spec.duration + "-tick contracts; recalibrating against Deriv results.");
-      }
-      return;
-    }
-    if (specLoses(spec, tick.digit) === actualLoss) {
-      if (reader.k === k) reader.streak++; else { reader.k = k; reader.streak = 1; }
-    } else { reader.k = null; reader.streak = 0; }
-    if (reader.streak >= reader.need) {
-      reader.enabled = true;
-      log("Ultra-fast recovery reading ON: " + spec.duration + "-tick result position confirmed on " + reader.streak + " contracts (tick " + reader.k + ").");
-    }
-  }
   const bal = { value: null };     // account balance (read from Deriv, then kept up to date locally)
   let resolveDone;
   const done = new Promise((res) => { resolveDone = res; });
@@ -435,98 +404,47 @@ function startPHReverseEngine(deps, cfg, hooks) {
   // Returns { earlyLoss, final }. `final` resolves with the settled contract (Deriv's confirmed result).
   // `earlyLoss` (only when useEarly) resolves the moment an update shows the contract ended on a LOSING exit digit.
   // Re-subscribes by itself if the socket is rebuilt.
-  // Shared open-contract monitor: one proposal_open_contract subscription serves every
-  // contract bought by this engine. Recovery execution remains driven by the calibrated
-  // live-tick reader above and never waits for this stream's settlement message.
-  const contractWatches = new Map();
-  let sharedPocUnsub = null, sharedPocSocket = null, sharedPocOffReconnect = null;
-  let sharedPocRetryTimer = null, sharedPocRetryDelay = 1000, sharedPocOpening = false;
-
-  function closeSharedPoc() {
-    if (sharedPocUnsub) { try { sharedPocUnsub(); } catch (_) {} }
-    sharedPocUnsub = null; sharedPocSocket = null;
-  }
-  function scheduleSharedPocRetry() {
-    if (ended || !contractWatches.size || sharedPocRetryTimer) return;
-    const delay = sharedPocRetryDelay;
-    sharedPocRetryDelay = Math.min(30000, sharedPocRetryDelay * 2);
-    sharedPocRetryTimer = setTimeout(function () {
-      sharedPocRetryTimer = null;
-      ensureSharedPoc();
-    }, delay);
-  }
-  function handleSharedPocError(err) {
-    log("Contract monitor temporarily unavailable: " + ((err && err.message) || "API error") + ". Retrying without stopping the bot.");
-    closeSharedPoc();
-    scheduleSharedPocRetry();
-  }
-  function ensureSharedPoc() {
-    if (ended || !contractWatches.size || sharedPocOpening) return;
-    const sid = socketId();
-    if (sharedPocUnsub && (sid === null || sharedPocSocket === sid)) return;
-    closeSharedPoc();
-    sharedPocOpening = true;
-    try {
-      // Omitting contract_id asks Deriv for updates covering all open contracts.
-      sharedPocUnsub = deps.subscribe({ proposal_open_contract: 1 }, function (data) {
-        if (ended) return;
-        if (data && data.error) { handleSharedPocError(data.error); return; }
-        const poc = data && data.proposal_open_contract;
-        if (!poc || poc.contract_id === undefined || poc.contract_id === null) return;
-        const watch = contractWatches.get(String(poc.contract_id));
-        if (!watch || watch.finished) return;
-        const settled = poc.is_sold || (poc.status && poc.status !== "open");
-        if (watch.useEarly && !earlyDisabled && !watch.earlySent && (poc.is_expired || settled)) {
-          const d = exitDigitOf(poc);
-          if (d !== null && specLoses(watch.spec, d)) {
-            watch.earlySent = true;
-            watch.resolveEarly({ early: true, fromTick: false });
-          }
-        }
-        if (settled) {
-          learnFastReader(watch.spec, watch, poc);
-          watch.finished = true;
-          contractWatches.delete(String(poc.contract_id));
-          tickWatches.delete(watch);
-          watch.resolveFinal(poc);
-          if (!contractWatches.size) closeSharedPoc();
-        }
-      });
-      sharedPocSocket = socketId();
-      sharedPocRetryDelay = 1000;
-    } catch (e) {
-      handleSharedPocError(e);
-    } finally {
-      sharedPocOpening = false;
-    }
-  }
   function watchContract(contractId, spec, useEarly) {
+    let unsub = null, offRe = null, finished = false, earlySent = false, subSocket = null;
     let resolveEarly, resolveFinal, rejectFinal;
     const earlyLoss = new Promise((res) => { resolveEarly = res; });
     const final = new Promise((res, rej) => { resolveFinal = res; rejectFinal = rej; });
-    const watch = {
-      contractId: String(contractId), spec: spec, useEarly: !!useEarly,
-      ticks: [], earlyTriggered: false, earlySent: false, finished: false,
-      earlyLoss: earlyLoss, final: final, resolveEarly: resolveEarly, resolveFinal: resolveFinal,
-      rejectFinal: rejectFinal,
-      triggerEarly: function () {
-        if (!watch.earlySent && !watch.finished) {
-          watch.earlySent = true; watch.earlyTriggered = true;
-          resolveEarly({ early: true, fromTick: true });
-        }
+    final.catch(noop);   // the owner handles errors; this only silences "unhandled rejection" noise
+    const cleanup = function () {
+      finished = true;
+      if (unsub) { try { unsub(); } catch (_) {} }
+      if (offRe) offRe();
+    };
+    const open = function () {
+      if (finished) return;
+      const sid = socketId();
+      if (unsub && sid !== null && subSocket === sid) return;     // already watching on this connection
+      if (unsub) { try { unsub(); } catch (_) {} unsub = null; }
+      try {
+        unsub = deps.subscribe({ proposal_open_contract: 1, contract_id: contractId }, function (data) {
+          if (finished) return;
+          if (data.error) { cleanup(); return rejectFinal(new Error(data.error.message || "Could not watch the contract.")); }
+          const poc = data.proposal_open_contract;
+          if (!poc) return;
+          const settled = poc.is_sold || (poc.status && poc.status !== "open");
+          if (useEarly && !earlyDisabled && !earlySent && (poc.is_expired || settled)) {
+            const d = exitDigitOf(poc);
+            if (d !== null && specLoses(spec, d)) { earlySent = true; resolveEarly({ early: true }); }
+          }
+          if (settled) { cleanup(); resolveFinal(poc); }
+        });
+        subSocket = sid;
+      } catch (e) {
+        unsub = null; subSocket = null;      // socket not ready: try again as soon as it is back
+        waitForConnection().then(
+          function () { if (!finished) open(); },
+          function (err) { if (!finished) { cleanup(); rejectFinal(err); } });
       }
     };
-    tickWatches.add(watch);
-    final.catch(noop);
-    contractWatches.set(String(contractId), watch);
-    ensureSharedPoc();
-    return watch;
+    open();
+    offRe = deps.onReconnect ? deps.onReconnect(open) : null;
+    return { earlyLoss: earlyLoss, final: final };
   }
-  sharedPocOffReconnect = deps.onReconnect ? deps.onReconnect(function () {
-    closeSharedPoc();
-    if (sharedPocRetryTimer) { clearTimeout(sharedPocRetryTimer); sharedPocRetryTimer = null; }
-    ensureSharedPoc();
-  }) : null;
 
   // One more contract is now open / confirmed. Keeps count so the bot only ends once everything is settled.
   function trackOpen(watch, contractId) {
@@ -552,9 +470,6 @@ function startPHReverseEngine(deps, cfg, hooks) {
     running = false; paused = false; releasePauseWaiters();
     if (offTick) offTick();
     if (offReconnect) offReconnect();
-    if (sharedPocOffReconnect) sharedPocOffReconnect();
-    if (sharedPocRetryTimer) clearTimeout(sharedPocRetryTimer);
-    closeSharedPoc();
     if (watchdog) clearInterval(watchdog);
     reconnectNoticeOn = false;
     autoPaused = false; autoPauseMode = null; autoShadow = null;
@@ -743,42 +658,13 @@ function startPHReverseEngine(deps, cfg, hooks) {
       const results = await Promise.all(bought.map(async function (x) {
         const cid = x.r.buy.contract_id;
         const row = addRow(x.spec, "Entry", S, cid, 0);
-        const watch = watchContract(cid, x.spec, cfg.immediate && cfg.recoveryEnabled && !earlyDisabled);
+        const watch = watchContract(cid, x.spec, false);   // entry results are only ever taken from Deriv's confirmed result
         trackOpen(watch, cid);
         emitState();
-        const first = await Promise.race([watch.earlyLoss, watch.final]);
-        if (first && first.early) {
-          // The entry contract's exit tick is already known to be losing. Start its
-          // corresponding recovery leg immediately; reconcile the provisional result later.
-          setRow(row, false, -S, false);
-          const leg = newLeg(x.spec.side);
-          leg.level = st.carry + 1;
-          if (!rec) {
-            rec = leg;
-            setMode("recovery");
-            runRecovery(leg);
-          } else {
-            recQueue.push(leg);
-          }
-          const fp = watch.final.then(function (poc) {
-            if (wonOf(poc)) {
-              earlyDisabled = true;
-              const reader = fastReaderFor(watch.spec.duration);
-              reader.enabled = false; reader.k = null; reader.streak = 0; reader.need = 10;
-              setRow(row, true, Number(poc.profit) || 0, true);
-              log("WARNING: the early entry-loss reading disagreed with Deriv's final result. Fast reading is disabled for this run.");
-            } else {
-              setRow(row, false, Number(poc.profit) || -S, true);
-            }
-            emitState();
-          });
-          pendingFinal = fp;
-          return { spec: x.spec, won: false, earlyStarted: true };
-        }
-        const poc = first;
+        const poc = await watch.final;
         const won = wonOf(poc);
         setRow(row, won, Number(poc.profit) || 0, true);
-        return { spec: x.spec, won: won, earlyStarted: false };
+        return { spec: x.spec, won: won };
       }));
 
       // Open entry contracts may settle while paused, but no next-stage strategy work proceeds until Resume.
@@ -796,7 +682,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
       const hit = limitHit();
       if (hit) { stopWith(hit); }
       else if (running && lost.length) {
-        if (cfg.recoveryEnabled) lost.filter((r) => !r.earlyStarted).forEach((r) => recQueue.push(newLeg(r.spec.side)));
+        if (cfg.recoveryEnabled) lost.forEach((r) => recQueue.push(newLeg(r.spec.side)));
         else log("Recovery is switched off - the loss is recorded and the bot goes back to waiting for the next entry.");
       }
     } catch (e) {
@@ -810,13 +696,11 @@ function startPHReverseEngine(deps, cfg, hooks) {
   }
 
   // ---------- Recovery: one losing side, same contract, same barrier ----------
-  function reconcile(row, poc, leg, watch) {
+  function reconcile(row, poc, leg) {
     // The early (exit-digit) read said LOSS; Deriv's confirmed result replaces it here.
     const actual = Number(poc.profit) || 0;
     if (wonOf(poc)) {
       earlyDisabled = true;
-      const reader = fastReaderFor(watch && watch.spec ? watch.spec.duration : cfg.recDuration);
-      reader.enabled = false; reader.k = null; reader.streak = 0; reader.need = 10;
       leg.cycleWon = true;      // the cycle really did win; the trade already placed is the last one
       recoveryLossStreak = 0;
       setRow(row, true, actual, true);
@@ -858,7 +742,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
         const cid = bought.buy.contract_id;
         const row = addRow(spec, "Recovery", stake, cid, leg.level);
         if (lossSeenAt !== null) { log("timing: loss seen -> next recovery buy confirmed in " + ms(lossSeenAt, confirmedAt) + " [" + lastTrace + "]"); lossSeenAt = null; }
-        const useEarly = cfg.immediate && !earlyDisabled;
+        const useEarly = cfg.immediate && cfg.fastRecovery && !earlyDisabled;
         const watch = watchContract(cid, spec, useEarly);
         trackOpen(watch, cid);
         refreshQuotes();          // quote for the stake we would use after a loss
@@ -871,7 +755,7 @@ function startPHReverseEngine(deps, cfg, hooks) {
           won = false;
           setRow(row, false, -stake, false);       // ESTIMATED until Deriv confirms (reconcile below)
           const fp = watch.final.then(
-            function (poc) { if (pendingFinal === fp) pendingFinal = null; log("timing: Deriv's confirmed result came " + ms(seenAt, now()) + " after the loss was read from the exit digit."); reconcile(row, poc, leg, watch); },
+            function (poc) { if (pendingFinal === fp) pendingFinal = null; log("timing: Deriv's confirmed result came " + ms(seenAt, now()) + " after the loss was read from the exit digit."); reconcile(row, poc, leg); },
             function () { if (pendingFinal === fp) pendingFinal = null; });
           pendingFinal = fp;
         } else {
@@ -939,17 +823,6 @@ function startPHReverseEngine(deps, cfg, hooks) {
     if (ended || paused || t.symbol !== cfg.symbol) return;
     const digit = Number(Number(t.quote).toFixed(cfg.pipDecimals).slice(-1));
     lastDigit = digit;
-    // Calibrated loss detection runs directly on the market tick callback.
-    tickWatches.forEach(function (watch) {
-      watch.ticks.push({ digit: digit, at: now() });
-      if (cfg.immediate && !earlyDisabled && !watch.earlyTriggered) {
-        const reader = fastReaderFor(watch.spec.duration);
-        if (reader.enabled && watch.ticks.length === reader.k && specLoses(watch.spec, digit)) {
-          watch.earlyTriggered = true;
-          watch.triggerEarly();
-        }
-      }
-    });
     if (hooks.tickDigit) hooks.tickDigit(digit);
     if (running && autoPaused) {
       processAutoPauseTick(digit);
@@ -994,8 +867,6 @@ function startPHReverseEngine(deps, cfg, hooks) {
   // quotes belonged to the old connection.
   offReconnect = deps.onReconnect ? deps.onReconnect(function () {
     if (!paused) {
-      tickWatches.forEach(function (watch) { watch.ticks.length = 0; watch.earlyTriggered = false; });
-      fastReaders.forEach(function (reader) { reader.enabled = false; reader.k = null; reader.streak = 0; });
       st.entryCount = 0;
       if (rec && rec.phase === "winning") rec.patCount = 0;
       if (rec && rec.phase === "confirm") rec.count = 0;
